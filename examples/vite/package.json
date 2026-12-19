@@ -1,0 +1,7 @@
+{
+  "name": "large-file-download-in-web-vite-example",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Vite ?worker smoke page for large-file-download-in-web. It is built by `npm run check:bundler` from the repository root, which packs the library and installs the tarball here; the page itself is not meant for people."
+}
