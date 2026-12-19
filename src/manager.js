@@ -1,8 +1,9 @@
 /**
- * 主线程侧的下载管理器：按需创建 Worker、收发命令、转发事件、维护运行中的任务，并在 Worker 失控时收场。
+ * 主线程侧的下载管理器：决定每个任务写到哪个文件，按需创建 Worker、收发命令、转发事件、维护运行中的任务，
+ * 并在 Worker 失控时收场。
  *
- * 这里不碰文件系统和下载逻辑：目标文件句柄与运行参数在主线程这一侧解析好之后随 `start` 命令交给
- * Worker（方案 3.6）。浏览器全局一律经 `options.env ?? globalThis` 访问，测试里注入替身。
+ * 这里不碰下载逻辑：`start()` 只做方案 3.6 的句柄来源判定，下载、落库、合并都在 Worker 里。
+ * 浏览器全局一律经 `options.env ?? globalThis` 访问，测试里注入替身。
  *
  * 与 Worker 之间的约定（方案 3.5）：
  * - 每条命令带 `requestId`，应答经 `tracker` 交回发出它的那个 Promise。超时的请求以 `ERR_TIMEOUT` reject，
@@ -12,7 +13,7 @@
  *   终止这个实例，下次调用时重建。
  */
 
-import { DEFAULTS } from './defaults.js'
+import { DEFAULTS, resolveRunOptions } from './defaults.js'
 import { DownloadError, ERROR_CODES, toDownloadError } from './errors.js'
 import { createEmitter } from './emitter.js'
 import {
@@ -27,11 +28,15 @@ import { ignore } from './worker/chunk.js'
 /** @typedef {import('./types.js').CommandType} CommandType */
 /** @typedef {import('./types.js').DownloadEventMap} DownloadEventMap */
 /** @typedef {import('./types.js').DownloadManager} DownloadManager */
+/** @typedef {import('./types.js').DownloadTask} DownloadTask */
 /** @typedef {import('./types.js').ManagerEnv} ManagerEnv */
 /** @typedef {import('./types.js').ManagerOptions} ManagerOptions */
+/** @typedef {import('./types.js').PermDirectoryHandle} PermDirectoryHandle */
 /** @typedef {import('./types.js').PermFileHandle} PermFileHandle */
+/** @typedef {import('./types.js').PermissionMethods} PermissionMethods */
 /** @typedef {import('./types.js').RecordReply} RecordReply */
 /** @typedef {import('./types.js').ReplyMessage} ReplyMessage */
+/** @typedef {import('./types.js').ResumeOptions} ResumeOptions */
 /** @typedef {import('./types.js').RunningEntry} RunningEntry */
 /** @typedef {import('./types.js').StartContext} StartContext */
 /** @typedef {import('./types.js').StartResult} StartResult */
@@ -39,9 +44,12 @@ import { ignore } from './worker/chunk.js'
 /** @typedef {import('./types.js').TaskInfo} TaskInfo */
 /** @typedef {import('./types.js').WorkerEventMessage} WorkerEventMessage */
 
+/** `fetch` 的 `credentials` 的全部取值 */
+const CREDENTIALS = ['omit', 'same-origin', 'include']
+
 /**
  * 当前环境是否具备库需要的全部能力：`FileSystemFileHandle`、`showDirectoryPicker` 或 `showSaveFilePicker`、
- * `Worker`、`indexedDB`、`AbortSignal.any`。`manager.start()` 的前置检查用的是同一个函数。
+ * `Worker`、`indexedDB`、`AbortSignal.any`。`start()` 的前置检查用的是同一个函数。
  *
  * @param {ManagerEnv} [env]
  * @returns {boolean}
@@ -60,8 +68,137 @@ export function isSupported(env = /** @type {ManagerEnv} */ (globalThis)) {
  * @param {unknown} value
  * @returns {value is Record<string, any>}
  */
-function isPlainObject(value) {
+function isObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is string}
+ */
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value !== ''
+}
+
+/**
+ * 异常的名字（`NotFoundError`、`NotAllowedError`……）。不是带名字的对象时是空串。
+ *
+ * @param {unknown} error
+ * @returns {string}
+ */
+function errorName(error) {
+  return isObject(error) && typeof error.name === 'string' ? error.name : ''
+}
+
+/**
+ * @param {string} message
+ * @param {unknown} [cause] 引发它的原始异常
+ * @returns {DownloadError}
+ */
+function invalidTask(message, cause) {
+  return new DownloadError('ERR_INVALID_TASK', message, { cause })
+}
+
+/**
+ * 任务描述的入口校验。它在一切副作用之前：此时没有碰任何句柄、没有弹任何选择器、没有向 Worker 发消息。
+ * 运行参数的校验（`resolveRunOptions`）紧随其后。
+ *
+ * @param {DownloadTask} task
+ * @throws {DownloadError} `ERR_INVALID_TASK`
+ */
+function validateTaskInput(task) {
+  if (!isObject(task)) throw invalidTask('The task must be an object')
+  if (!isNonEmptyString(task.id)) {
+    throw invalidTask('The task needs a non-empty id')
+  }
+  if (!isNonEmptyString(task.url)) {
+    throw invalidTask('The task needs a non-empty url')
+  }
+  if (
+    task.pickerMode !== undefined &&
+    task.pickerMode !== 'directory' &&
+    task.pickerMode !== 'save-file'
+  ) {
+    throw invalidTask("pickerMode must be 'directory' or 'save-file'")
+  }
+  if (
+    task.fileSize != null &&
+    !(Number.isSafeInteger(task.fileSize) && task.fileSize >= 0)
+  ) {
+    throw invalidTask(
+      `fileSize must be a non-negative integer, got ${task.fileSize}`,
+    )
+  }
+  if (task.headers !== undefined && !isObject(task.headers)) {
+    throw invalidTask('headers must be an object')
+  }
+  if (
+    task.credentials !== undefined &&
+    !CREDENTIALS.includes(task.credentials)
+  ) {
+    throw invalidTask('credentials must be omit, same-origin or include')
+  }
+  if (
+    task.fileHandle !== undefined &&
+    typeof task.fileHandle?.getFile !== 'function'
+  ) {
+    throw invalidTask('fileHandle must be a FileSystemFileHandle')
+  }
+  if (
+    task.directoryHandle !== undefined &&
+    typeof task.directoryHandle?.getFileHandle !== 'function'
+  ) {
+    throw invalidTask('directoryHandle must be a FileSystemDirectoryHandle')
+  }
+}
+
+/**
+ * 新建任务时文件名的校验。浏览器的 `getFileHandle` 对这些名字抛的是原始的 `TypeError`，
+ * 所以在弹任何选择器之前就拦下。
+ *
+ * @param {unknown} name
+ * @throws {DownloadError} `ERR_INVALID_TASK`
+ */
+function validateFileName(name) {
+  if (
+    !isNonEmptyString(name) ||
+    name === '.' ||
+    name === '..' ||
+    name.includes('/') ||
+    name.includes('\\')
+  ) {
+    throw invalidTask(
+      'fileName must be a non-empty string without path separators',
+    )
+  }
+}
+
+/**
+ * 选择器与文件系统操作抛出的异常的归类：用户关掉选择器是 `ERR_PICKER_ABORTED`；其余（权限被拒、
+ * 浏览器不支持的操作）都按权限处理，带 `cause`。
+ *
+ * @param {unknown} error
+ * @returns {DownloadError}
+ */
+function denied(error) {
+  if (errorName(error) === 'AbortError') {
+    return new DownloadError('ERR_PICKER_ABORTED', undefined, { cause: error })
+  }
+  return new DownloadError('ERR_PERMISSION_DENIED', undefined, { cause: error })
+}
+
+/**
+ * 目录的 `getFileHandle` 抛出的异常的归类：浏览器拒绝这个名字 → `ERR_INVALID_TASK`；
+ * 没有权限 → `ERR_PERMISSION_DENIED`（带 `cause`）。
+ *
+ * @param {unknown} error
+ * @returns {DownloadError}
+ */
+function directoryFailure(error) {
+  if (errorName(error) === 'TypeError') {
+    return invalidTask('The browser rejected the file name', error)
+  }
+  return denied(error)
 }
 
 /**
@@ -72,7 +209,7 @@ function isPlainObject(value) {
  * @returns {DownloadError}
  */
 function sendFailure(error) {
-  if (error instanceof Error && error.name === 'DataCloneError') {
+  if (errorName(error) === 'DataCloneError') {
     return new DownloadError(
       'ERR_INVALID_TASK',
       'The command to the worker contains values that cannot be structured-cloned',
@@ -89,20 +226,24 @@ function sendFailure(error) {
  * @returns {result is TaskInfo[]}
  */
 function isTaskList(result) {
-  return Array.isArray(result) && result.every(isPlainObject)
+  return Array.isArray(result) && result.every(isObject)
 }
 
 /**
- * `get` 应答的 `result` 必须是 `{ task, chunks }`：`task` 是快照或 `null`，`chunks` 是数组。
+ * `get` 应答的 `result` 必须是 `{ task, chunks }`：没有记录时 `task` 是 `null`，否则是带句柄与 `owned` 的快照；
+ * `chunks` 是数组。
  *
  * @param {unknown} result
  * @returns {result is RecordReply}
  */
 function isRecordReply(result) {
+  if (!isObject(result) || !Array.isArray(result.chunks)) return false
+  const task = result.task
+  if (task === null) return true
   return (
-    isPlainObject(result) &&
-    (result.task === null || isPlainObject(result.task)) &&
-    Array.isArray(result.chunks)
+    isObject(task) &&
+    isObject(task.fileHandle) &&
+    typeof task.owned === 'boolean'
   )
 }
 
@@ -113,7 +254,7 @@ function isRecordReply(result) {
  * @returns {result is StartResult}
  */
 function isStartResult(result) {
-  return isPlainObject(result) && isPlainObject(result.task)
+  return isObject(result) && isObject(result.task)
 }
 
 /**
@@ -133,21 +274,19 @@ export function createDownloadManager(options) {
   }
   const {
     createWorker,
+    pickDirectory,
     pickerMode = 'directory',
     defaults = {},
     requestTimeoutMs = DEFAULTS.requestTimeoutMs,
     debug = false,
   } = options
-  if (
-    options.pickDirectory !== undefined &&
-    typeof options.pickDirectory !== 'function'
-  ) {
+  if (pickDirectory !== undefined && typeof pickDirectory !== 'function') {
     throw new TypeError('pickDirectory must be a function')
   }
   if (pickerMode !== 'directory' && pickerMode !== 'save-file') {
     throw new TypeError("pickerMode must be 'directory' or 'save-file'")
   }
-  if (!isPlainObject(defaults)) {
+  if (!isObject(defaults)) {
     throw new TypeError('defaults must be an object')
   }
   if (
@@ -176,7 +315,7 @@ export function createDownloadManager(options) {
   const running = new Map()
   /** @type {Set<string>} 启动中集合：从校验 id 之后到 `start` 应答之前 */
   const starting = new Set()
-  /** @type {Map<string, FileSystemFileHandle>} 目标文件句柄，供 `isSameEntry` 检查 */
+  /** @type {Map<string, FileSystemFileHandle>} 运行中与启动中任务的目标文件句柄，供 `isSameEntry` 检查 */
   const targetHandles = new Map()
   /** @type {Map<number, StartContext>} `start` 请求的清理上下文，键是 `requestId` */
   const startContexts = new Map()
@@ -193,6 +332,11 @@ export function createDownloadManager(options) {
    */
   function emit(event, payload) {
     emitter.emit(event, payload)
+  }
+
+  /** manager 已销毁时，进行到一半的启动以 `ERR_DESTROYED` 结束 */
+  function assertAlive() {
+    if (destroyed) throw new DownloadError('ERR_DESTROYED')
   }
 
   /**
@@ -284,6 +428,7 @@ export function createDownloadManager(options) {
     switch (message.type) {
       case 'reply': {
         tracker.settle(message)
+        joinLiveStart(message)
         // Worker 理解不了的命令以 `ERR_PROTOCOL` 应答。它自己已经恢复，这里只告知一次，
         // 无论这条应答有没有匹配到在途请求
         if (
@@ -327,7 +472,7 @@ export function createDownloadManager(options) {
     if (payload.error !== undefined) {
       payload.error = deserializeError(payload.error)
     }
-    if (type === 'progress' && isPlainObject(payload.task)) {
+    if (type === 'progress' && isObject(payload.task)) {
       remember(id, /** @type {TaskInfo} */ (payload.task))
     }
     if (TERMINAL_EVENTS.includes(type)) forget(id)
@@ -335,8 +480,8 @@ export function createDownloadManager(options) {
   }
 
   /**
-   * `start` 成功：任务加入运行集合，发 `started`。Worker 在应答之后才发第一个 `progress`，
-   * 所以 `started` 总在它之前。
+   * `start` 成功：任务加入运行集合，发 `started`。正常应答在到达的那一刻由 `joinLiveStart` 同步调用，
+   * 迟到的成功应答由 `onLateReply` 调用。
    *
    * @param {StartContext} context
    * @param {StartResult} result
@@ -353,6 +498,39 @@ export function createDownloadManager(options) {
       resumed: resumed === true,
       reset: reset === true,
     })
+  }
+
+  /**
+   * 一条 `start` 请求的上下文用不到了：应答已被处理，或者请求以 `ERR_TIMEOUT` 之外的原因结束。
+   *
+   * @param {number} requestId
+   */
+  function releaseStartContext(requestId) {
+    startContexts.delete(requestId)
+  }
+
+  /**
+   * 没有超时的 `start` 请求等到了成功应答：当场让任务进入运行。
+   *
+   * 放在消息处理器里，而不是 `start()` 的续体里，为的是不依赖消息的调度：无论 Worker 的下一条事件
+   * 什么时候到，`started` 都先于它。形状不对的成功应答不在这里处理，由 `start()` 的续体按协议错误收场。
+   *
+   * 只处理没有超时的请求：超时请求的应答由 `tracker` 先交给 `onLateReply`，上下文在那里已经释放，
+   * 这里查不到；同一条应答再次到达时同样查不到，不会重复发 `started`。
+   *
+   * @param {ReplyMessage} message
+   */
+  function joinLiveStart(message) {
+    const requestId = message.requestId
+    if (typeof requestId !== 'number') return
+    const context = startContexts.get(requestId)
+    if (context === undefined || !message.ok) return
+    const result = message.result
+    if (!isStartResult(result)) return
+    releaseStartContext(requestId)
+    // 先移出启动中集合再发事件：监听里对它调 pause() 不会被当成启动中
+    starting.delete(context.id)
+    joinRun(context, result)
   }
 
   /**
@@ -383,7 +561,7 @@ export function createDownloadManager(options) {
     if (requestId === null) return
     const context = startContexts.get(requestId)
     if (context === undefined) return
-    startContexts.delete(requestId)
+    releaseStartContext(requestId)
     if (reply.ok) {
       const result = reply.result
       if (isStartResult(result)) {
@@ -454,6 +632,322 @@ export function createDownloadManager(options) {
   }
 
   /**
+   * 确认句柄有读写权限：先查，未授予再向用户申请。查询或申请抛错、申请之后仍未授予，都是
+   * `ERR_PERMISSION_DENIED`（抛错时带 `cause`）。
+   *
+   * 按规范 `mode` 缺省是 `'read'`，查到的是只读授权，所以两处都写明 `'readwrite'`。
+   * 两个方法都没有的浏览器里无从检查，放行：之后的写入会以 `ERR_PERMISSION_DENIED` 或 `ERR_WRITE_FAILED` 结束任务。
+   *
+   * @param {FileSystemHandle} handle
+   * @returns {Promise<void>}
+   * @throws {DownloadError} `ERR_PERMISSION_DENIED`
+   */
+  async function ensurePermission(handle) {
+    const target = /** @type {PermissionMethods} */ (handle)
+    if (!target.queryPermission && !target.requestPermission) return
+    const descriptor = { mode: 'readwrite' }
+    /** @type {PermissionState | undefined} */
+    let state
+    try {
+      if (target.queryPermission) {
+        state = await target.queryPermission(descriptor)
+      }
+      if (state !== 'granted' && target.requestPermission) {
+        state = await target.requestPermission(descriptor)
+      }
+    } catch (error) {
+      throw new DownloadError('ERR_PERMISSION_DENIED', undefined, {
+        cause: error,
+      })
+    }
+    if (state !== 'granted') throw new DownloadError('ERR_PERMISSION_DENIED')
+    assertAlive()
+  }
+
+  /**
+   * 目标文件是否存在：`getFile()`，`NotFoundError` 视为不存在。
+   *
+   * @param {FileSystemFileHandle} handle
+   * @returns {Promise<boolean>}
+   * @throws {DownloadError} `ERR_INVALID_TASK`：句柄读不了（不是 `NotFoundError`）
+   */
+  async function exists(handle) {
+    try {
+      await handle.getFile()
+      return true
+    } catch (error) {
+      if (errorName(error) === 'NotFoundError') return false
+      throw invalidTask('The target file cannot be read', error)
+    }
+  }
+
+  /**
+   * 新建任务的目录来源：使用方自己给了目录句柄就直接用，不再弹选择器；否则调 manager 选项
+   * `pickDirectory`，没给就是全局的 `showDirectoryPicker({ mode: 'readwrite' })`，函数不存在是 `ERR_NOT_SUPPORTED`。
+   *
+   * @param {DownloadTask} task
+   * @returns {Promise<FileSystemDirectoryHandle>}
+   * @throws {DownloadError} `ERR_NOT_SUPPORTED`、`ERR_PICKER_ABORTED`、`ERR_PERMISSION_DENIED`
+   */
+  async function pickDirectoryHandle(task) {
+    if (task.directoryHandle) return task.directoryHandle
+    let handle
+    try {
+      if (pickDirectory) {
+        handle = await pickDirectory()
+      } else {
+        const picker = env.showDirectoryPicker
+        if (typeof picker !== 'function') {
+          throw new DownloadError('ERR_NOT_SUPPORTED')
+        }
+        handle = await picker.call(env, { mode: 'readwrite' })
+      }
+    } catch (error) {
+      throw error instanceof DownloadError ? error : denied(error)
+    }
+    if (!isObject(handle) || typeof handle.getFileHandle !== 'function') {
+      throw new DownloadError(
+        'ERR_NOT_SUPPORTED',
+        'The directory picker did not return a directory handle',
+      )
+    }
+    assertAlive()
+    return /** @type {FileSystemDirectoryHandle} */ (handle)
+  }
+
+  /**
+   * 另存为：`showSaveFilePicker({ suggestedName })`，同名文件由浏览器自己与用户确认；函数不存在是 `ERR_NOT_SUPPORTED`。
+   *
+   * @param {string} fileName
+   * @returns {Promise<FileSystemFileHandle>}
+   * @throws {DownloadError} `ERR_NOT_SUPPORTED`、`ERR_PICKER_ABORTED`、`ERR_PERMISSION_DENIED`
+   */
+  async function pickFileHandle(fileName) {
+    if (typeof env.showSaveFilePicker !== 'function') {
+      throw new DownloadError('ERR_NOT_SUPPORTED')
+    }
+    let handle
+    try {
+      handle = await env.showSaveFilePicker({ suggestedName: fileName })
+    } catch (error) {
+      throw denied(error)
+    }
+    if (!isObject(handle) || typeof handle.getFile !== 'function') {
+      throw new DownloadError(
+        'ERR_NOT_SUPPORTED',
+        'The file picker did not return a file handle',
+      )
+    }
+    assertAlive()
+    return /** @type {FileSystemFileHandle} */ (handle)
+  }
+
+  /**
+   * 在目录里找目标文件。先不创建地找：找不到再由本库创建（之后失败时要删掉它）；找到了，`overwrite`
+   * 为真就用它，否则是 `ERR_FILE_EXISTS`。`getFileHandle` 抛出的异常在这里归类。
+   *
+   * @param {FileSystemDirectoryHandle} directoryHandle
+   * @param {string} fileName
+   * @param {boolean} overwrite
+   * @returns {Promise<{ fileHandle: FileSystemFileHandle, createdNow: boolean }>}
+   * @throws {DownloadError} `ERR_FILE_EXISTS`、`ERR_INVALID_TASK`、`ERR_PERMISSION_DENIED`
+   */
+  async function openInDirectory(directoryHandle, fileName, overwrite) {
+    const directory = /** @type {any} */ (directoryHandle)
+    let handle
+    try {
+      handle = await directory.getFileHandle(fileName)
+    } catch (error) {
+      if (errorName(error) !== 'NotFoundError') throw directoryFailure(error)
+      try {
+        handle = await directory.getFileHandle(fileName, { create: true })
+      } catch (createError) {
+        throw directoryFailure(createError)
+      }
+      return {
+        fileHandle: /** @type {FileSystemFileHandle} */ (handle),
+        createdNow: true,
+      }
+    }
+    if (!overwrite) {
+      throw new DownloadError('ERR_FILE_EXISTS')
+    }
+    return {
+      fileHandle: /** @type {FileSystemFileHandle} */ (handle),
+      createdNow: false,
+    }
+  }
+
+  /**
+   * 决定目标文件，方案 3.6 的句柄来源判定：记录里的句柄 > `task.fileHandle` > 目录模式 / 另存为。
+   * 记录里的句柄优先，因为已写入的字节在那个文件里。
+   *
+   * 新建任务三种来源都要定 `owned`：文件是本库这次创建的，或者现在还不存在（首次合并才会写进内容），
+   * 文件里的内容才归本库所有。
+   *
+   * @param {DownloadTask} task
+   * @param {TaskDetail | null} stored 记录的快照；没有记录为 `null`
+   * @returns {Promise<{ fileHandle: FileSystemFileHandle, owned: boolean, createdNow: boolean }>}
+   * @throws {DownloadError}
+   */
+  async function resolveFileHandle(task, stored) {
+    if (stored) {
+      const fileHandle = /** @type {FileSystemFileHandle} */ (stored.fileHandle)
+      await ensurePermission(fileHandle)
+      return { fileHandle, owned: stored.owned === true, createdNow: false }
+    }
+    if (task.fileHandle) {
+      const fileHandle = task.fileHandle
+      return {
+        fileHandle,
+        owned: !(await exists(fileHandle)),
+        createdNow: false,
+      }
+    }
+    // 使用方自己拿着目录句柄时走目录模式，不看 `pickerMode`
+    const mode = task.directoryHandle
+      ? 'directory'
+      : (task.pickerMode ?? pickerMode)
+    /** @type {FileSystemFileHandle} */
+    let fileHandle
+    let createdNow = false
+    if (mode === 'directory') {
+      const directoryHandle = await pickDirectoryHandle(task)
+      // 先拿权限，再碰目录：权限失效时目录里不会多出任何东西
+      await ensurePermission(directoryHandle)
+      const opened = await openInDirectory(
+        directoryHandle,
+        /** @type {string} */ (task.fileName),
+        task.overwrite === true,
+      )
+      fileHandle = opened.fileHandle
+      createdNow = opened.createdNow
+    } else {
+      fileHandle = await pickFileHandle(/** @type {string} */ (task.fileName))
+      await ensurePermission(fileHandle)
+    }
+    const owned = createdNow || !(await exists(fileHandle))
+    return { fileHandle, owned, createdNow }
+  }
+
+  /**
+   * 目标文件不能与本管理器另一个运行中或启动中的任务相同。
+   *
+   * @param {string} id
+   * @param {FileSystemFileHandle} fileHandle
+   * @returns {Promise<void>}
+   * @throws {DownloadError} `ERR_FILE_IN_USE`
+   */
+  async function assertNotInUse(id, fileHandle) {
+    for (const [otherId, otherHandle] of targetHandles) {
+      if (otherId === id) continue
+      let same
+      try {
+        same = await fileHandle.isSameEntry(otherHandle)
+      } catch (error) {
+        throw invalidTask('The target file handle cannot be compared', error)
+      }
+      if (same) throw new DownloadError('ERR_FILE_IN_USE')
+    }
+  }
+
+  /**
+   * 新建或继续一个任务：决定目标文件，向 Worker 发 `start`，应答之后任务进入运行。
+   *
+   * 清理上下文在 `start` 消息发出之前登记。请求以 `ERR_TIMEOUT` 之外的错误结束时上下文随即可删；
+   * `ERR_TIMEOUT` 时保留——迟到的应答到达时仍要能找到占位文件（`onLateReply`）。
+   *
+   * @param {DownloadTask} task
+   * @param {{ requireRecord?: boolean }} [control] `requireRecord`：没有记录时以 `ERR_TASK_NOT_FOUND` 结束（`resume()` 用）
+   * @returns {Promise<TaskInfo>} 应答里的快照
+   * @throws {DownloadError}
+   */
+  async function start(task, { requireRecord = false } = {}) {
+    if (destroyed) throw new DownloadError('ERR_DESTROYED')
+    if (!isSupported(env)) throw new DownloadError('ERR_NOT_SUPPORTED')
+    validateTaskInput(task)
+    // 只为校验：默认值在 Worker 的 prepare 里才填
+    resolveRunOptions(task, defaults)
+    const id = task.id
+    if (running.has(id) || starting.has(id)) {
+      throw new DownloadError('ERR_ALREADY_RUNNING')
+    }
+    starting.add(id)
+    /** @type {StartContext} */
+    const context = {
+      id,
+      fileHandle: /** @type {FileSystemFileHandle} */ (
+        /** @type {unknown} */ (null)
+      ),
+      createdNow: false,
+    }
+    /** @type {number | null} `start` 请求的 `requestId`；没发出去时是 `null` */
+    let requestId = null
+    try {
+      const stored = (await readRecord(id)).task
+      if (stored === null) {
+        if (requireRecord) throw new DownloadError('ERR_TASK_NOT_FOUND')
+        // 此时还没有弹任何选择器
+        validateFileName(task.fileName)
+      }
+      const { fileHandle, owned, createdNow } = await resolveFileHandle(
+        task,
+        stored,
+      )
+      context.fileHandle = fileHandle
+      context.createdNow = createdNow
+      targetHandles.set(id, fileHandle)
+      await assertNotInUse(id, fileHandle)
+      const promise = request(
+        'start',
+        { task: { ...task, fileHandle, owned }, defaults },
+        (issued) => {
+          requestId = issued
+          startContexts.set(issued, context)
+        },
+      )
+      const result = await promise
+      if (!isStartResult(result)) {
+        throw new DownloadError(
+          'ERR_PROTOCOL',
+          'The worker sent a malformed start reply',
+        )
+      }
+      if (requestId !== null) releaseStartContext(requestId)
+      // 任务已在应答到达的那一刻进入运行并发过 started（joinLiveStart）
+      return result.task
+    } catch (error) {
+      const failure = toDownloadError(error)
+      // 超时的请求保留上下文，等迟到的应答（onLateReply）
+      if (requestId !== null && failure.code !== ERROR_CODES.ERR_TIMEOUT) {
+        releaseStartContext(requestId)
+      }
+      failStart(context, failure)
+      targetHandles.delete(id)
+      throw failure
+    } finally {
+      starting.delete(id)
+    }
+  }
+
+  /**
+   * 按记录续传：`start({ id, url, headers, credentials, fileSize }, { requireRecord: true })` 的薄封装。
+   *
+   * @param {string} id
+   * @param {ResumeOptions} [opts]
+   * @returns {Promise<TaskInfo>}
+   * @throws {DownloadError}
+   */
+  function resume(id, opts) {
+    /** @type {any} */
+    const task = { id, url: opts?.url }
+    if (opts?.headers !== undefined) task.headers = opts.headers
+    if (opts?.credentials !== undefined) task.credentials = opts.credentials
+    if (opts?.fileSize != null) task.fileSize = opts.fileSize
+    return start(task, { requireRecord: true })
+  }
+
+  /**
    * 剥离 `get` 应答里不对外的 `fileHandle` 与 `owned`。
    *
    * @param {TaskDetail} task
@@ -510,7 +1004,7 @@ export function createDownloadManager(options) {
 
   /**
    * 对运行中的任务发 `paused(reason: 'user')`，终止 Worker，清空监听。记录保留，之后可以新建 manager 续传。
-   * 再调用任何方法都以 `ERR_DESTROYED` reject。
+   * 再调用任何方法都以 `ERR_DESTROYED` reject；进行到一半的启动同样以 `ERR_DESTROYED` 结束并清理占位文件。
    */
   function destroy() {
     if (destroyed) return
@@ -529,9 +1023,11 @@ export function createDownloadManager(options) {
     emitter.clear()
   }
 
-  /** @type {Omit<DownloadManager, 'start' | 'resume' | 'pause' | 'cancel'>} */
+  /** @type {Omit<DownloadManager, 'pause' | 'cancel'>} */
   const manager = {
     defaults,
+    start,
+    resume,
     listTasks,
     getTask,
     on,

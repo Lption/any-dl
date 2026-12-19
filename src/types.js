@@ -224,15 +224,25 @@ export {}
  */
 
 /**
- * 文件句柄在非标准成员上的补充类型。`queryPermission`、`requestPermission` 和句柄自己的 `remove`
- * 在 Chromium 里可用，但 lib.dom 没有声明；用到时把 `FileSystemFileHandle` 断言成它。
- * 三个成员都按可能缺失处理，调用前要判断。
+ * 句柄在非标准成员上的补充类型。`queryPermission`、`requestPermission` 在 Chromium 里文件句柄与目录句柄
+ * 都有，但 lib.dom 没有声明。两个成员都按可能缺失处理，调用前要判断。
  *
- * @typedef {FileSystemFileHandle & {
- *   queryPermission?: (descriptor: { mode: string }) => Promise<PermissionState>,
- *   requestPermission?: (descriptor: { mode: string }) => Promise<PermissionState>,
- *   remove?: (options?: object) => Promise<void>,
- * }} PermFileHandle
+ * @typedef {object} PermissionMethods
+ * @property {(descriptor: { mode: string }) => Promise<PermissionState>} [queryPermission]
+ * @property {(descriptor: { mode: string }) => Promise<PermissionState>} [requestPermission]
+ */
+
+/**
+ * 文件句柄加上它的非标准成员：权限查询与申请，以及句柄自己的 `remove`（只有文件句柄有）。
+ * 用到时把 `FileSystemFileHandle` 断言成它。
+ *
+ * @typedef {FileSystemFileHandle & PermissionMethods & { remove?: (options?: object) => Promise<void> }} PermFileHandle
+ */
+
+/**
+ * 目录句柄加上它的非标准成员：权限查询与申请。用到时把 `FileSystemDirectoryHandle` 断言成它。
+ *
+ * @typedef {FileSystemDirectoryHandle & PermissionMethods} PermDirectoryHandle
  */
 
 /**

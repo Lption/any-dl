@@ -13,7 +13,8 @@ import { serializeError } from '../../src/protocol.js'
 
 /**
  * 脚本化应答：键是命令类型，值是 `'hang'`（不应答）、函数（收到消息时在微任务里调用，返回值成为成功
- * 应答的 `result`，抛出的值成为错误应答）或其他值（直接作为成功应答的 `result`）。没有登记的类型不应答。
+ * 应答的 `result`，抛出的值成为错误应答；函数也可以自己返回 `'hang'`，表示它已经用 `reply()`、`event()`
+ * 发过要发的东西）或其他值（直接作为成功应答的 `result`）。没有登记的类型不应答。
  *
  * @typedef {Record<string, 'hang' | ((message: any) => unknown)>} WorkerScript
  */
@@ -46,7 +47,9 @@ export class FakeWorker extends EventTarget {
       try {
         const result =
           typeof responder === 'function' ? responder(message) : responder
-        this.reply(message.requestId, { ok: true, result })
+        if (result !== 'hang') {
+          this.reply(message.requestId, { ok: true, result })
+        }
       } catch (error) {
         this.reply(message.requestId, { ok: false, error })
       }
