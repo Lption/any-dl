@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 
@@ -38,9 +38,18 @@ describe('package.json', () => {
     assert.equal(pkg.engines.node, '>=20.3')
   })
 
-  it('has no runtime dependencies and is free of side effects', () => {
-    assert.equal(pkg.sideEffects, false)
+  it('has no runtime dependencies, and the worker entry is the only side effect', () => {
     assert.equal('dependencies' in pkg, false)
+    // Worker 入口靠模块尾部的顶层语句自举。声明成 false 时，使用方自己的 Worker 文件里
+    // `import 'large-file-download-in-web/worker'` 会被打包工具整行摇掉（T15 实测），所以列为例外
+    assert.deepEqual(pkg.sideEffects, ['./src/worker/index.js'])
+    // 路径写错的话这条例外不会生效，而且没有任何报错：逐个核对文件存在
+    for (const file of pkg.sideEffects) {
+      assert.ok(
+        existsSync(new URL(`../${file}`, import.meta.url)),
+        `${file} does not exist`,
+      )
+    }
   })
 
   it('needs no build step', () => {

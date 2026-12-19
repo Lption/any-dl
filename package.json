@@ -24,7 +24,9 @@
     "type": "git",
     "url": "git+ssh://git@github.com/Lption/large-file-download-in-web.git"
   },
-  "sideEffects": false,
+  "sideEffects": [
+    "./src/worker/index.js"
+  ],
   "scripts": {
     "test": "ls tests/*.test.js && node --test tests/*.test.js",
     "lint": "eslint .",
