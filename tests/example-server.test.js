@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { readdir, readFile, rm, symlink } from 'node:fs/promises'
 import { get } from 'node:http'
 import { resolve } from 'node:path'
-import { readFile, rm, symlink } from 'node:fs/promises'
 import { after, before, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
@@ -16,9 +16,27 @@ import {
   demoFileNamed,
   sha256Of,
 } from '../examples/vanilla/demo-content.mjs'
+import {
+  applyEvent,
+  buildTask,
+  buttonsFor,
+  describeError,
+  downloadUrl,
+  formatBytes,
+  newRow,
+  pageDefaults,
+  parseFileList,
+  progressText,
+  statusText,
+} from '../examples/vanilla/main.js'
 import { createDemoServer } from '../examples/vanilla/server.mjs'
+import { DEFAULTS, resolveRunOptions } from '../src/defaults.js'
+import { DownloadError } from '../src/errors.js'
 
 /** @typedef {import('../examples/vanilla/server.mjs').DemoServer} DemoServer */
+/** @typedef {import('../examples/vanilla/main.js').RowEvent} RowEvent */
+/** @typedef {import('../examples/vanilla/main.js').RowModel} RowModel */
+/** @typedef {import('../src/types.js').TaskInfo} TaskInfo */
 
 const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url))
 /** 示例页自己的目录：静态文件的两个根目录之一 */
@@ -26,6 +44,7 @@ const EXAMPLE_DIR = fileURLToPath(
   new URL('../examples/vanilla/', import.meta.url),
 )
 const MiB = 1024 * 1024
+const GiB = 1024 * MiB
 /** 库的缺省分片大小：`failRange` 的序号按它算 */
 const CHUNK = 50 * MiB
 /** 示例页发给演示服务器的请求头；服务器只看它有没有 */
@@ -189,6 +208,33 @@ async function startOwn() {
     close: () => own.close(),
   }
 }
+
+/**
+ * 目录下的全部 `.js` 文件，路径相对仓库根（如 `src/worker/index.js`），按字母序。
+ *
+ * @param {string} dir 相对仓库根的目录
+ * @returns {Promise<string[]>}
+ */
+async function listJs(dir) {
+  const entries = await readdir(new URL(`../${dir}/`, import.meta.url), {
+    withFileTypes: true,
+  })
+  /** @type {string[]} */
+  const found = []
+  for (const entry of entries) {
+    const path = `${dir}/${entry.name}`
+    if (entry.isDirectory()) found.push(...(await listJs(path)))
+    else if (entry.name.endsWith('.js')) found.push(path)
+  }
+  return found.sort()
+}
+
+/**
+ * 一段源码里相对的导入或再导出：`import … from './x.js'`（花括号可以跨行）、`export … from './x.js'`、
+ * `import './x.js'`。库里的导入都是静态导入，没有裸的包名。
+ */
+const IMPORT =
+  /\b(?:import|export)\s+[\w*\s{},]*?\s*from\s*['"]([^'"]+)['"]|\bimport\s*['"]([^'"]+)['"]/g
 
 describe('demo content', () => {
   const ten = known('demo-10MiB.bin')
@@ -809,18 +855,31 @@ describe('the demo server', () => {
   })
 
   test('serves the package sources and the example folder, and refuses to leave them', async (t) => {
-    // TC-185：`/` 与 `/main.js` 要等 T14 的示例页文件就位才能断言 200；这里先钉住目录映射与防穿越
+    // TC-185：`/`、`/main.js`、`/src/index.js`、`/src/worker/index.js` 四个正常路径都是 200，内容与磁盘上一致；
+    // `/` 就是示例页的 index.html
     const files = [
+      ['/index.html', 'examples/vanilla/index.html'],
+      ['/main.js', 'examples/vanilla/main.js'],
+      ['/style.css', 'examples/vanilla/style.css'],
       ['/src/index.js', 'src/index.js'],
       ['/src/worker/index.js', 'src/worker/index.js'],
       ['/src/worker/core.js', 'src/worker/core.js'],
       ['/demo-content.mjs', 'examples/vanilla/demo-content.mjs'],
       ['/server.mjs', 'examples/vanilla/server.mjs'],
     ]
+    /** @type {Record<string, RegExp>} 期望的 Content-Type；没列出的是 `text/javascript` */
+    const types = {
+      '/index.html': /^text\/html/,
+      '/style.css': /^text\/css/,
+    }
     for (const [path, file] of files) {
       const { status, headers, bytes } = await getBytes(base, path)
       assert.equal(status, 200, path)
-      assert.match(headers.get('content-type') ?? '', /^text\/javascript/, path)
+      assert.match(
+        headers.get('content-type') ?? '',
+        types[path] ?? /^text\/javascript/,
+        path,
+      )
       assert.equal(headers.get('content-length'), String(bytes.length), path)
       assert.deepEqual(
         bytes,
@@ -828,11 +887,15 @@ describe('the demo server', () => {
         path,
       )
     }
-    // `/` 就是示例页的 index.html：T14 之前还没有这个文件，两者同为 404；之后同为 200 且内容相同
     const root = await getRawPath(port, '/')
-    const index = await getRawPath(port, '/index.html')
-    assert.equal(root.status, index.status)
-    if (root.status === 200) assert.deepEqual(root.bytes, index.bytes)
+    assert.equal(root.status, 200)
+    assert.deepEqual(
+      root.bytes,
+      await readFile(
+        new URL('../examples/vanilla/index.html', import.meta.url),
+      ),
+    )
+    assert.equal((await getRawPath(port, '/main.js')).status, 200)
     // 目录与不存在的文件；给文件加上结尾斜杠也不算这个文件
     for (const path of [
       '/src',
@@ -903,5 +966,690 @@ describe('the demo server', () => {
     } finally {
       await rm(link, { force: true })
     }
+  })
+
+  test('serves the example page: its three blocks, and every module it loads', async () => {
+    // TC-186：两处标题在页面里；能力提示、文件列表、任务列表三个位置都在
+    const page = await getBytes(base, '/')
+    assert.equal(page.status, 200)
+    assert.match(page.headers.get('content-type') ?? '', /^text\/html/)
+    const html = page.bytes.toString('utf8')
+    assert.match(html, /<h2 id="files-title">可下载文件<\/h2>/)
+    assert.match(html, /<h2 id="tasks-title">下载任务<\/h2>/)
+    for (const id of [
+      'support',
+      'notices',
+      'files',
+      'opt-no-size',
+      'opt-save-as',
+      'tasks',
+      'cancel-dialog',
+      'cancel-name',
+    ]) {
+      assert.ok(html.includes(`id="${id}"`), id)
+    }
+
+    // 页面引用自己的文件只用相对地址；都取得到，类型正确
+    const linked = [...html.matchAll(/\b(?:src|href)="([^"]+)"/g)]
+      .map((match) => match[1] ?? '')
+      .filter((path) => path.startsWith('./'))
+      .sort()
+    assert.deepEqual(linked, ['./main.js', './style.css'])
+    const script = await getBytes(base, '/main.js')
+    assert.equal(script.status, 200)
+    assert.match(script.headers.get('content-type') ?? '', /^text\/javascript/)
+    const style = await getBytes(base, '/style.css')
+    assert.equal(style.status, 200)
+    assert.match(style.headers.get('content-type') ?? '', /^text\/css/)
+    const source = script.bytes.toString('utf8')
+
+    // 架构【修订】B2：库入口写成磁盘上的相对路径，浏览器从 /main.js 解析到 /src/index.js
+    assert.ok(source.includes("from '../../src/index.js'"))
+    assert.equal((await getBytes(base, '/src/index.js')).status, 200)
+
+    // Worker 的地址相对页面脚本解析，落在 /src/worker/index.js
+    assert.ok(
+      source.includes("new URL('./src/worker/index.js', import.meta.url)"),
+    )
+    const origin = new URL(base)
+    const worker = new URL('./src/worker/index.js', new URL('/main.js', origin))
+    assert.equal(worker.pathname, '/src/worker/index.js')
+
+    // 页面启动要加载两张模块图：主线程的从 /main.js 走，Worker 的从入口走。沿相对导入各走一遍：
+    // 每个导入都是相对的、落在 /src/ 里、取得到，类型是 JavaScript
+    /** @type {URL[]} */
+    const queue = [new URL('/main.js', origin), worker]
+    /** @type {Set<string>} */
+    const seen = new Set()
+    while (queue.length > 0) {
+      const url = /** @type {URL} */ (queue.shift())
+      if (seen.has(url.pathname)) continue
+      seen.add(url.pathname)
+      const module = await getBytes(base, url.pathname)
+      assert.equal(module.status, 200, url.pathname)
+      assert.match(
+        module.headers.get('content-type') ?? '',
+        /^text\/javascript/,
+        url.pathname,
+      )
+      for (const match of module.bytes.toString('utf8').matchAll(IMPORT)) {
+        const specifier = match[1] ?? match[2] ?? ''
+        const where = `${url.pathname}: ${specifier}`
+        assert.ok(specifier.startsWith('.'), where)
+        const target = new URL(specifier, url)
+        assert.equal(target.origin, origin.origin, where)
+        assert.ok(target.pathname.startsWith('/src/'), where)
+        queue.push(target)
+      }
+    }
+    // 库里的每个模块都在这两张图里，没有页面加载不到的模块。
+    // `types.js` 例外：它只有 JSDoc 类型，运行时没有模块导入它
+    const expected = (await listJs('src'))
+      .filter((path) => path !== 'src/types.js')
+      .map((path) => `/${path}`)
+    assert.deepEqual([...seen].sort(), ['/main.js', ...expected].sort())
+  })
+})
+
+describe('example page (the half of main.js that does not touch the DOM)', () => {
+  const PAGE = 'http://127.0.0.1:5173/'
+  /** 目录句柄的替身：`buildTask` 只看它在不在 */
+  const directory = /** @type {FileSystemDirectoryHandle} */ (
+    /** @type {unknown} */ ({})
+  )
+
+  /**
+   * 一份任务快照，缺的字段取 10 MiB 文件刚启动时的值。
+   *
+   * @param {Partial<TaskInfo>} [fields]
+   * @returns {TaskInfo}
+   */
+  const info = (fields = {}) => ({
+    id: 'demo-10MiB.bin',
+    fileName: 'demo-10MiB.bin',
+    fileSize: 10 * MiB,
+    chunkSize: 50 * MiB,
+    mergedSize: 0,
+    bufferedSize: 0,
+    loaded: 0,
+    createdAt: 1,
+    updatedAt: 1,
+    ...fields,
+  })
+
+  /** @type {RowEvent} */
+  const attempt = { type: 'attempt', attempt: 1 }
+  /** @type {RowEvent} */
+  const started = { type: 'started', task: info(), reset: false }
+
+  /**
+   * 依次把事件作用在一个新任务行上。
+   *
+   * @param {RowEvent[]} events
+   * @param {string} [id]
+   * @returns {RowModel}
+   */
+  const run = (events, id = 'demo-10MiB.bin') =>
+    events.reduce(applyEvent, newRow(id, id))
+
+  test('download URLs carry the address bar fault parameters verbatim, and nothing else', () => {
+    // 手测 3、5、8、12、14、15、18 条：地址栏上的故障参数原样附加到每个下载地址上
+    const search =
+      '?maxStallMs=60000&throttle=52428800&stall=1&failEvery=2&debug=1&noRange=0&failRange=2&maxRange=10485760&authFailFrom=314572800'
+    const url = new URL(downloadUrl(PAGE, 'demo-10MiB.bin', search))
+    assert.equal(url.pathname, '/api/download/demo-10MiB.bin')
+    assert.deepEqual(
+      [...url.searchParams],
+      [
+        ['throttle', '52428800'],
+        ['stall', '1'],
+        ['failEvery', '2'],
+        ['noRange', '0'],
+        ['failRange', '2'],
+        ['maxRange', '10485760'],
+        ['authFailFrom', '314572800'],
+      ],
+    )
+    // 一个故障参数都没有：不带查询串
+    assert.equal(
+      downloadUrl(PAGE, 'demo-10MiB.bin', ''),
+      `${PAGE}api/download/demo-10MiB.bin`,
+    )
+    assert.equal(
+      downloadUrl(PAGE, 'demo-10MiB.bin', '?maxStallMs=1000'),
+      `${PAGE}api/download/demo-10MiB.bin`,
+    )
+    // 值原样保留（服务器不接受它的活，由任务行上的错误说明）；同一个键出现两次也照样带上
+    const odd = new URL(
+      downloadUrl(PAGE, 'demo-10MiB.bin', '?failRange=abc&failRange=2'),
+    )
+    assert.deepEqual(odd.searchParams.getAll('failRange'), ['abc', '2'])
+    // 文件名里会拆开地址的字符被转义
+    const tricky = new URL(downloadUrl(PAGE, 'a?b#c.bin', '?stall=1'))
+    assert.equal(tricky.pathname, '/api/download/a%3Fb%23c.bin')
+    assert.deepEqual([...tricky.searchParams], [['stall', '1']])
+  })
+
+  test('page defaults: a 300 MiB threshold and a 10 s stall budget, accepted by the library', () => {
+    // 5 片一批、每片 50 MiB，阈值在批末检查：首次合并发生在已缓冲 500 MiB 时
+    assert.deepEqual(pageDefaults(''), {
+      defaults: { mergeThresholdBytes: 300 * MiB, maxStallMs: 10 * 1000 },
+      warnings: [],
+    })
+    // 其余 5 个运行参数由库填上它的默认值（`requestTimeoutMs` 是 manager 选项，不在运行参数里）
+    assert.deepEqual(resolveRunOptions({}, pageDefaults('').defaults), {
+      chunkSize: DEFAULTS.chunkSize,
+      parallel: DEFAULTS.parallel,
+      maxRetries: DEFAULTS.maxRetries,
+      retryDelayMs: DEFAULTS.retryDelayMs,
+      idleTimeoutMs: DEFAULTS.idleTimeoutMs,
+      mergeThresholdBytes: 300 * MiB,
+      maxStallMs: 10 * 1000,
+    })
+  })
+
+  test('the address bar overrides maxStallMs and idleTimeoutMs; other values are ignored with a warning', () => {
+    // 手测 12、15 条
+    assert.deepEqual(pageDefaults('?maxStallMs=60000&idleTimeoutMs=5000'), {
+      defaults: {
+        mergeThresholdBytes: 300 * MiB,
+        maxStallMs: 60000,
+        idleTimeoutMs: 5000,
+      },
+      warnings: [],
+    })
+    assert.deepEqual(pageDefaults('?idleTimeoutMs=5000').defaults, {
+      mergeThresholdBytes: 300 * MiB,
+      maxStallMs: 10 * 1000,
+      idleTimeoutMs: 5000,
+    })
+    for (const bad of ['abc', '0', '-5', '1.5', '1e3', '']) {
+      const { defaults, warnings } = pageDefaults(`?maxStallMs=${bad}`)
+      assert.equal(defaults.maxStallMs, 10 * 1000, bad)
+      assert.equal(defaults.idleTimeoutMs, undefined, bad)
+      assert.deepEqual(warnings, [
+        `地址栏参数 maxStallMs=${bad} 不是正整数，已忽略`,
+      ])
+    }
+    assert.equal(
+      pageDefaults('?maxStallMs=x&idleTimeoutMs=y').warnings.length,
+      2,
+    )
+  })
+
+  test('the task handed to start(): the fixed header, the size, the cached directory', () => {
+    const file = known('demo-10MiB.bin')
+    const context = {
+      base: PAGE,
+      search: '?stall=1',
+      directoryHandle: directory,
+      overwrite: false,
+    }
+    const task = buildTask({ file, noSize: false, saveAs: false }, context)
+    assert.deepEqual(task, {
+      id: 'demo-10MiB.bin',
+      url: 'http://127.0.0.1:5173/api/download/demo-10MiB.bin?stall=1',
+      fileName: 'demo-10MiB.bin',
+      headers: { Authorization: 'Bearer demo-token' },
+      fileSize: 10 * MiB,
+      directoryHandle: directory,
+    })
+    // 没有缓存的目录：不传 directoryHandle，manager 会弹目录选择器
+    assert.equal(
+      'directoryHandle' in
+        buildTask(
+          { file, noSize: false, saveAs: false },
+          { ...context, directoryHandle: null },
+        ),
+      false,
+    )
+    // 两次 `start` 各有自己的 headers 对象
+    assert.notEqual(
+      buildTask({ file, noSize: false, saveAs: false }, context).headers,
+      buildTask({ file, noSize: false, saveAs: false }, context).headers,
+    )
+  })
+
+  test('the two checkboxes: no size leaves fileSize out; save-as passes pickerMode and drops the directory', () => {
+    // 手测 10、11、14、16、21 条
+    const file = known('demo-10MiB.bin')
+    const context = {
+      base: PAGE,
+      search: '',
+      directoryHandle: directory,
+      overwrite: false,
+    }
+    const noSize = buildTask({ file, noSize: true, saveAs: false }, context)
+    assert.equal('fileSize' in noSize, false)
+    assert.equal(noSize.directoryHandle, directory)
+    const saveAs = buildTask({ file, noSize: false, saveAs: true }, context)
+    assert.deepEqual(
+      [saveAs.pickerMode, 'directoryHandle' in saveAs, saveAs.fileSize],
+      ['save-file', false, 10 * MiB],
+    )
+    const plain = buildTask({ file, noSize: false, saveAs: false }, context)
+    assert.equal('pickerMode' in plain, false)
+    assert.equal('overwrite' in plain, false)
+  })
+
+  test('overwrite and retry: the same task with overwrite: true and the cached directory', () => {
+    // 手测 6 条
+    const file = known('demo-10MiB.bin')
+    const context = {
+      base: PAGE,
+      search: '',
+      directoryHandle: directory,
+      overwrite: false,
+    }
+    const first = buildTask({ file, noSize: false, saveAs: false }, context)
+    const retried = buildTask(
+      { file, noSize: false, saveAs: false },
+      { ...context, overwrite: true },
+    )
+    assert.equal(retried.overwrite, true)
+    const { overwrite, ...rest } = retried
+    assert.equal(overwrite, true)
+    assert.deepEqual(rest, first)
+  })
+
+  test('a row follows the events: the buttons switch with the state, terminal rows stay', () => {
+    // 手测 4、20 条
+    let row = run([attempt])
+    assert.deepEqual(
+      [row.state, buttonsFor(row), statusText(row)],
+      ['starting', [], '启动中…'],
+    )
+    row = run([attempt, started])
+    assert.deepEqual(
+      [row.state, buttonsFor(row), statusText(row), row.fileName],
+      ['downloading', ['pause', 'cancel'], '下载中', 'demo-10MiB.bin'],
+    )
+    row = run([
+      attempt,
+      started,
+      {
+        type: 'progress',
+        task: info({ loaded: 4 * MiB, bufferedSize: 4 * MiB }),
+      },
+    ])
+    assert.deepEqual(
+      [row.state, row.task?.loaded, row.task?.bufferedSize],
+      ['downloading', 4 * MiB, 4 * MiB],
+    )
+
+    // 用户暂停、出错暂停、`error` 终态：都是「继续」「取消」
+    const byUser = run([
+      attempt,
+      started,
+      { type: 'paused', task: info(), reason: 'user' },
+    ])
+    assert.deepEqual(
+      [byUser.state, statusText(byUser), byUser.error, buttonsFor(byUser)],
+      ['paused', '已暂停', null, ['resume', 'cancel']],
+    )
+    const byError = run([
+      attempt,
+      started,
+      {
+        type: 'paused',
+        task: info(),
+        reason: 'error',
+        error: new DownloadError('ERR_HTTP', undefined, { httpStatus: 401 }),
+      },
+    ])
+    assert.deepEqual(
+      [byError.state, statusText(byError), buttonsFor(byError)],
+      ['paused', '已暂停（出错）', ['resume', 'cancel']],
+    )
+    assert.match(byError.error ?? '', /登录已过期/)
+    const failed = run([
+      attempt,
+      started,
+      {
+        type: 'error',
+        task: info(),
+        error: new DownloadError('ERR_RANGE_NOT_SUPPORTED'),
+      },
+    ])
+    assert.deepEqual(
+      [
+        failed.state,
+        statusText(failed),
+        buttonsFor(failed),
+        failed.task?.fileSize,
+        failed.error,
+      ],
+      [
+        'failed',
+        '出错',
+        ['resume', 'cancel'],
+        10 * MiB,
+        'ERR_RANGE_NOT_SUPPORTED: The server ignored the Range request',
+      ],
+    )
+    // `error` 事件不带快照时沿用最近一次的
+    const withoutTask = applyEvent(run([attempt, started]), {
+      type: 'error',
+      task: null,
+      error: new DownloadError('ERR_INCOMPLETE'),
+    })
+    assert.equal(withoutTask.task?.fileSize, 10 * MiB)
+    assert.equal(
+      withoutTask.error,
+      'ERR_INCOMPLETE: The download ended with an incomplete file',
+    )
+
+    // 终态的行保留，没有按钮
+    const completed = run([
+      attempt,
+      started,
+      {
+        type: 'completed',
+        task: info({ loaded: 10 * MiB, mergedSize: 10 * MiB }),
+      },
+    ])
+    assert.deepEqual(
+      [
+        completed.state,
+        statusText(completed),
+        buttonsFor(completed),
+        completed.task?.mergedSize,
+      ],
+      ['completed', '已完成', [], 10 * MiB],
+    )
+    const removed = run([
+      attempt,
+      started,
+      { type: 'cancelled', fileRemoved: true },
+    ])
+    assert.deepEqual(
+      [removed.state, statusText(removed), buttonsFor(removed), removed.note],
+      ['cancelled', '已取消', [], null],
+    )
+    // `cancelled` 里 fileRemoved 为 false：提示文件没有删除（手测 6、16 条看得到）
+    const kept = run([
+      attempt,
+      started,
+      { type: 'cancelled', fileRemoved: false },
+    ])
+    assert.equal(kept.note, '未完成的文件没有删除')
+
+    // 上次没下完的任务：页面加载时渲染成「已暂停」行（手测 2 条）
+    row = run([
+      { type: 'restored', task: info({ loaded: MiB, bufferedSize: MiB }) },
+    ])
+    assert.deepEqual(
+      [row.state, statusText(row), buttonsFor(row), row.task?.loaded],
+      ['paused', '已暂停', ['resume', 'cancel'], MiB],
+    )
+    // 续传时记录因文件大小变化被重置：行里说明
+    row = run([
+      { type: 'restored', task: info() },
+      { type: 'attempt', attempt: 2 },
+      { type: 'started', task: info(), reset: true },
+    ])
+    assert.equal(row.note, '文件大小与记录里的不同，已从头开始')
+  })
+
+  test('applyEvent leaves its input alone, and a row that has not started has nothing to show', () => {
+    const idle = newRow('demo-0MiB.bin', 'demo-0MiB.bin')
+    assert.deepEqual(
+      [
+        idle.state,
+        statusText(idle),
+        buttonsFor(idle),
+        progressText(idle.state, idle.task),
+      ],
+      ['idle', '', [], ''],
+    )
+    assert.equal(idle.task, null)
+    assert.equal(idle.error, null)
+    // 启动成功清掉上一次留下的错误与「同名文件」标记
+    const restarted = applyEvent(
+      { ...idle, fileExists: true, error: 'ERR_FILE_EXISTS', note: 'old' },
+      { type: 'started', task: info(), reset: false },
+    )
+    assert.deepEqual(
+      [
+        restarted.state,
+        restarted.error,
+        restarted.fileExists,
+        restarted.note,
+        restarted.fileName,
+      ],
+      ['downloading', null, false, null, 'demo-10MiB.bin'],
+    )
+    const before = run([attempt, started])
+    const after = applyEvent(before, {
+      type: 'progress',
+      task: info({ loaded: MiB }),
+    })
+    assert.notEqual(after, before)
+    assert.equal(before.task?.loaded, 0)
+    assert.equal(after.task?.loaded, MiB)
+    // 一次新的尝试清掉上一次的错误与说明
+    const retry = applyEvent(
+      { ...run([attempt, started]), error: 'old', note: 'old note' },
+      { type: 'attempt', attempt: 9 },
+    )
+    assert.deepEqual(
+      [retry.state, retry.error, retry.note, retry.beforeStart, retry.attempt],
+      ['starting', null, null, 'downloading', 9],
+    )
+  })
+
+  test('ERR_FILE_EXISTS offers overwrite and retry wherever the row returns to; other start failures only show the error', () => {
+    // 手测 6 条
+    const exists = run([
+      attempt,
+      {
+        type: 'start-failed',
+        attempt: 1,
+        error: new DownloadError('ERR_FILE_EXISTS'),
+      },
+    ])
+    assert.deepEqual(
+      [exists.state, buttonsFor(exists), exists.fileExists, exists.error],
+      [
+        'idle',
+        ['overwrite'],
+        true,
+        'ERR_FILE_EXISTS: A file with this name already exists in the target directory',
+      ],
+    )
+    // 已经完成的行再点一次「下载」、撞上同名文件：行还是「已完成」，按钮只有「覆盖并重试」
+    const again = run([
+      attempt,
+      started,
+      { type: 'completed', task: info({ loaded: 10 * MiB }) },
+      { type: 'attempt', attempt: 2 },
+      {
+        type: 'start-failed',
+        attempt: 2,
+        error: new DownloadError('ERR_FILE_EXISTS'),
+      },
+    ])
+    assert.deepEqual(
+      [again.state, statusText(again), again.fileExists, buttonsFor(again)],
+      ['completed', '已完成', true, ['overwrite']],
+    )
+    // 继续被另一个标签页挡住（手测 7 条）：回到已暂停，错误显示出来
+    const refused = run([
+      { type: 'restored', task: info() },
+      { type: 'attempt', attempt: 3 },
+      {
+        type: 'start-failed',
+        attempt: 3,
+        error: new DownloadError('ERR_ALREADY_RUNNING'),
+      },
+    ])
+    assert.deepEqual(
+      [refused.state, refused.fileExists, refused.error, buttonsFor(refused)],
+      [
+        'paused',
+        false,
+        'ERR_ALREADY_RUNNING: The task is already running or starting',
+        ['resume', 'cancel'],
+      ],
+    )
+    // 不是库抛出的值：只留文案
+    const plain = run([
+      attempt,
+      { type: 'start-failed', attempt: 1, error: new TypeError('boom') },
+    ])
+    assert.deepEqual(
+      [plain.state, plain.error, buttonsFor(plain)],
+      ['idle', 'boom', []],
+    )
+    // 别的启动尝试的失败不动这一行（手测 20 条：对运行中的行又点了一次下载）
+    const running = run([attempt, started])
+    assert.equal(
+      applyEvent(running, {
+        type: 'start-failed',
+        attempt: 2,
+        error: new DownloadError('ERR_ALREADY_RUNNING'),
+      }),
+      running,
+    )
+    // 尝试编号对得上、但这一行已经进入运行：同样不动
+    assert.equal(
+      applyEvent(running, {
+        type: 'start-failed',
+        attempt: 1,
+        error: new Error('late'),
+      }),
+      running,
+    )
+    // 编号对不上：不动
+    const waiting = run([{ type: 'attempt', attempt: 5 }])
+    assert.equal(
+      applyEvent(waiting, {
+        type: 'start-failed',
+        attempt: 4,
+        error: new Error('late'),
+      }).state,
+      'starting',
+    )
+  })
+
+  test('progress text: unknown size, writing to disk, and the fraction', () => {
+    // 手测 10、19 条
+    assert.equal(
+      progressText('downloading', info({ fileSize: null })),
+      '正在获取文件大小…',
+    )
+    assert.equal(
+      progressText('downloading', info({ loaded: 10 * MiB })),
+      '正在写入磁盘',
+    )
+    // 完成或暂停之后不再说「正在写入磁盘」
+    assert.equal(
+      progressText('completed', info({ loaded: 10 * MiB })),
+      '10 MiB / 10 MiB（100%）',
+    )
+    assert.equal(
+      progressText('paused', info({ loaded: 10 * MiB })),
+      '10 MiB / 10 MiB（100%）',
+    )
+    assert.equal(
+      progressText('downloading', info({ loaded: MiB })),
+      '1 MiB / 10 MiB（10%）',
+    )
+    assert.equal(
+      progressText('downloading', info({ loaded: 3 * MiB + 512 * 1024 + 3 })),
+      '3.50 MiB / 10 MiB（35%）',
+    )
+    assert.equal(
+      progressText(
+        'downloading',
+        info({ fileSize: 3 * GiB, loaded: 650 * MiB }),
+      ),
+      '650 MiB / 3 GiB（21.1%）',
+    )
+    assert.equal(
+      progressText('completed', info({ fileSize: 0, loaded: 0 })),
+      '0 B / 0 B（100%）',
+    )
+  })
+
+  test('an error is shown with its code, message, HTTP status and sizes; a 401 asks to log in again', () => {
+    // 手测 5、18 条
+    assert.equal(
+      describeError(
+        new DownloadError('ERR_HTTP', undefined, { httpStatus: 401 }),
+      ),
+      'ERR_HTTP: The server replied with a non-retryable status（HTTP 401）。登录已过期，请重新登录后继续',
+    )
+    assert.equal(
+      describeError(
+        new DownloadError('ERR_CHUNK_FAILED', 'chunk 2 failed', {
+          httpStatus: 500,
+        }),
+      ),
+      'ERR_CHUNK_FAILED: chunk 2 failed（HTTP 500）',
+    )
+    assert.equal(
+      describeError(
+        new DownloadError('ERR_SIZE_MISMATCH', undefined, {
+          expectedSize: 3 * GiB,
+          actualSize: 3 * GiB + 1,
+        }),
+      ),
+      'ERR_SIZE_MISMATCH: The file size reported by the server differs from the known size（应为 3 GiB，实际 3072.00 MiB）',
+    )
+    assert.equal(
+      describeError(new DownloadError('ERR_RANGE_NOT_SUPPORTED')),
+      'ERR_RANGE_NOT_SUPPORTED: The server ignored the Range request',
+    )
+    assert.equal(describeError(new TypeError('boom')), 'boom')
+    assert.equal(describeError('plain'), 'plain')
+    assert.equal(describeError(null), 'null')
+  })
+
+  test('bytes are shown in the largest exact unit', () => {
+    assert.deepEqual(
+      [
+        0,
+        1024,
+        10 * MiB,
+        1200 * MiB,
+        3 * GiB,
+        3 * MiB + 512 * 1024,
+        3 * MiB + 512 * 1024 + 3,
+      ].map((bytes) => formatBytes(bytes)),
+      ['0 B', '1 KiB', '10 MiB', '1200 MiB', '3 GiB', '3584 KiB', '3.50 MiB'],
+    )
+  })
+
+  test('the file list is checked before it is shown', () => {
+    assert.deepEqual(parseFileList(DEMO_FILES), {
+      files: DEMO_FILES.map((file) => ({
+        name: file.name,
+        size: file.size,
+        sha256: file.sha256,
+      })),
+      problems: [],
+    })
+    assert.deepEqual(parseFileList('nope'), {
+      files: [],
+      problems: ['文件列表不是一个数组'],
+    })
+    const bad = parseFileList([
+      { name: '../escape', size: 1, sha256: 'a'.repeat(64) },
+      { name: 'ok.bin', size: -1, sha256: 'a'.repeat(64) },
+      { name: 'ok.bin', size: 1, sha256: 'xyz' },
+      null,
+      { name: 'fine.bin', size: 0, sha256: 'b'.repeat(64) },
+    ])
+    assert.deepEqual(
+      bad.files.map((file) => file.name),
+      ['fine.bin'],
+    )
+    assert.deepEqual(bad.problems, [
+      '第 1 项的名字不合法',
+      'ok.bin 的大小不合法',
+      'ok.bin 的 sha-256 不合法',
+      '第 4 项的名字不合法',
+    ])
   })
 })

@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>large-file-download-in-web 示例</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="page-head">
+      <h1>large-file-download-in-web 示例</h1>
+      <p class="hint">
+        只在 Chromium 116 及以上、localhost 或 HTTPS
+        下工作。下载目录只在第一次下载时选一次。
+      </p>
+      <p id="support" class="support">正在检查浏览器能力…</p>
+      <ul id="notices" class="notices" aria-live="polite"></ul>
+    </header>
+
+    <main>
+      <section aria-labelledby="files-title">
+        <h2 id="files-title">可下载文件</h2>
+        <p class="hint">
+          地址栏上的故障参数（<code>throttle</code>、<code>failEvery</code>、<code>failRange</code>、<code>maxRange</code>、<code>stall</code>、<code>noRange</code>、<code>authFailFrom</code>）会原样附加到每个下载地址上，刷新页面后新的值生效。<code>maxStallMs</code>、<code>idleTimeoutMs</code>（毫秒）覆盖页面的默认值：停滞预算
+          10 秒，空闲超时沿用库的 30 秒。
+        </p>
+        <ul id="files" class="files">
+          <li class="empty">正在读取文件列表…</li>
+        </ul>
+        <fieldset class="options">
+          <legend>下载选项</legend>
+          <label>
+            <input type="checkbox" id="opt-no-size" />
+            不传文件大小（演示自动推断）
+          </label>
+          <label>
+            <input type="checkbox" id="opt-save-as" />
+            使用『另存为』对话框
+          </label>
+        </fieldset>
+      </section>
+
+      <section aria-labelledby="tasks-title">
+        <h2 id="tasks-title">下载任务</h2>
+        <ol id="tasks" class="tasks">
+          <li class="empty">还没有任务</li>
+        </ol>
+      </section>
+    </main>
+
+    <dialog id="cancel-dialog" class="dialog">
+      <!-- 原生确认框：确认按钮的点击是新的用户手势，随后申请删除文件的权限才拿得到 -->
+      <form method="dialog">
+        <p>
+          取消「<span id="cancel-name"></span>」会删除未完成的文件。确定取消吗？
+        </p>
+        <menu>
+          <li>
+            <button type="submit" value="back" class="secondary">返回</button>
+          </li>
+          <li>
+            <button type="submit" value="confirm" class="danger">
+              删除文件并取消
+            </button>
+          </li>
+        </menu>
+      </form>
+    </dialog>
+
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>
