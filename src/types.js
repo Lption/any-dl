@@ -1,0 +1,352 @@
+/**
+ * 全库共用的 JSDoc 类型。本文件只有注释与 `export {}`，不产生任何运行时代码，
+ * 其他模块用 `import('./types.js').X` 引用这里的类型。
+ *
+ * 字段与取值规则以方案 3.3（数据模型）、3.5（消息协议）、3.6（主线程 API）为准。
+ */
+
+export {}
+
+/* ------------------------------ 使用方可见的类型 ------------------------------ */
+
+/**
+ * 传给 `manager.start()` 的任务描述。
+ *
+ * @typedef {object} DownloadTask
+ * @property {string} id 任务 id，续传时凭它找到记录
+ * @property {string} url 下载地址。不进记录，所以续传时必须重新给
+ * @property {string} [fileName] 目标文件名。新建任务必填；有记录时不用也不校验
+ * @property {number | null} [fileSize] 文件字节数。未传时由首个响应推断
+ * @property {Record<string, string>} [headers] 附加请求头，使用方自带的 `Range` 会被覆盖；必须可结构化克隆
+ * @property {RequestInit['credentials']} [credentials] 与 `fetch` 的同名参数含义相同
+ * @property {FileSystemFileHandle} [fileHandle] 直接指定目标文件
+ * @property {FileSystemDirectoryHandle} [directoryHandle] 使用方自己持有的目录句柄；给了就不再弹目录选择器
+ * @property {boolean} [overwrite] 目录里已有同名文件时是否覆盖，默认 `false`
+ * @property {'directory' | 'save-file'} [pickerMode] 新建任务的保存方式，覆盖 manager 的同名选项
+ * @property {number} [chunkSize] 分片大小（字节），默认 50 MiB。既进记录，也参与续传一致性校验
+ * @property {number} [parallel] 每批并发的请求数，默认 5
+ * @property {number} [maxRetries] 单个区间首次之外再试的次数，默认 3
+ * @property {number} [retryDelayMs] 区间内首次重试前等待的毫秒数，默认 1000；之后指数增长，上限 30 s
+ * @property {number} [idleTimeoutMs] 一个请求多久没有任何字节到达就放弃这次尝试，默认 30000
+ * @property {number} [mergeThresholdBytes] 已缓冲达到多少字节就在批末合并写盘，默认 1 GiB
+ * @property {number} [maxStallMs] 一个任务多久没有任何进展就暂停，默认 5 分钟
+ */
+
+/**
+ * `manager.resume()` 的第二个参数。续传时请求相关的东西都要重新给，`url` 必填。
+ *
+ * @typedef {object} ResumeOptions
+ * @property {string} url
+ * @property {Record<string, string>} [headers]
+ * @property {RequestInit['credentials']} [credentials]
+ * @property {number | null} [fileSize]
+ */
+
+/**
+ * 任务快照。Worker 的 `get`、`list` 和事件里都带它，manager 原样转发给使用方。
+ * `fileSize` 在首个成功响应之前是 `null`，进度百分比由使用方自己算。
+ *
+ * @typedef {object} TaskInfo
+ * @property {string} id
+ * @property {string} fileName
+ * @property {number | null} fileSize
+ * @property {number} chunkSize
+ * @property {number} mergedSize 已确认写入文件的字节数，对应 `[0, mergedSize)`
+ * @property {number} bufferedSize 已落库、尚未写盘的分片字节总和
+ * @property {number} loaded 等于 `mergedSize + bufferedSize`
+ * @property {number} createdAt
+ * @property {number} updatedAt 任务记录的 `updatedAt` 与最后一片的 `updatedAt` 取较大者
+ */
+
+/**
+ * `createDownloadManager()` 的选项。
+ *
+ * @typedef {object} ManagerOptions
+ * @property {() => Worker} createWorker 必填，返回一个模块 Worker
+ * @property {() => Promise<FileSystemDirectoryHandle>} [pickDirectory] 替换默认的目录选择器
+ * @property {'directory' | 'save-file'} [pickerMode] 新建任务的默认保存方式，默认 `'directory'`
+ * @property {RunOptionDefaults} [defaults] 运行参数的默认值，只影响之后新建的任务
+ * @property {number} [requestTimeoutMs] 每个跨线程请求的超时（毫秒），默认 30000
+ * @property {boolean} [debug] 为 `true` 时在控制台打印收发的消息
+ */
+
+/**
+ * 主线程对外的七个事件，事件名到载荷类型的映射。
+ * `started` 由 `start` 的应答转化而来，其余五个转发自 Worker 事件，`workererror` 来自 Worker 故障。
+ *
+ * @typedef {object} DownloadEventMap
+ * @property {{ id: string, task: TaskInfo, resumed: boolean, reset: boolean }} started
+ * @property {{ id: string, task: TaskInfo }} progress
+ * @property {{ id: string, task: TaskInfo }} completed
+ * @property {{ id: string, task: TaskInfo, reason: 'user' | 'error', error?: import('./errors.js').DownloadError }} paused
+ * @property {{ id: string, fileRemoved: boolean }} cancelled
+ * @property {{ id: string, task?: TaskInfo, error: import('./errors.js').DownloadError }} error
+ * @property {{ error: import('./errors.js').DownloadError }} workererror
+ */
+
+/**
+ * `createDownloadManager()` 的返回值。
+ *
+ * @typedef {object} DownloadManager
+ * @property {(task: DownloadTask) => Promise<TaskInfo>} start 新建或继续一个任务，任务启动后 resolve
+ * @property {(id: string, opts: ResumeOptions) => Promise<TaskInfo>} resume 按记录续传
+ * @property {(id: string) => Promise<TaskInfo | null>} pause 运行中：任务结束后 resolve。以 `completed` 结束给最终快照；以 `cancelled` 结束或记录已不存在给 `null`；其余给当前快照。未运行：当前快照或 `null`
+ * @property {(id: string, options?: { removeFile?: boolean }) => Promise<{ fileRemoved: boolean, outcome?: 'completed' }>} cancel 清理完成后 resolve；`removeFile` 缺省等于记录的 `owned`，`outcome` 只在 `'completed'` 时出现
+ * @property {() => Promise<TaskInfo[]>} listTasks 未完成的任务
+ * @property {(id: string) => Promise<TaskInfo | null>} getTask
+ * @property {<K extends keyof DownloadEventMap>(event: K, listener: (payload: DownloadEventMap[K]) => void) => () => void} on 订阅事件，返回取消监听的函数
+ * @property {() => void} destroy 对运行中的任务发 `paused(reason: 'user')`，终止 Worker，清空监听；记录保留
+ */
+
+/* -------------------------- 运行参数与 Worker 内部类型 -------------------------- */
+
+/**
+ * 一次运行用到的 7 个运行参数，全部已填好默认值。`requestTimeoutMs` 是 manager 选项，不在此列。
+ *
+ * @typedef {object} RunOptions
+ * @property {number} chunkSize
+ * @property {number} parallel
+ * @property {number} maxRetries
+ * @property {number} retryDelayMs
+ * @property {number} idleTimeoutMs
+ * @property {number} mergeThresholdBytes
+ * @property {number} maxStallMs
+ */
+
+/**
+ * 运行参数的默认值，即 `manager.defaults`：7 个运行参数里给了哪些就算哪些。
+ *
+ * @typedef {Partial<RunOptions>} RunOptionDefaults
+ */
+
+/**
+ * 一次运行的上下文：`prepare` 解析好的运行参数，加上注入的依赖和回调。
+ * 时钟、等待、定时器都以参数注入，测试里换成假的。
+ *
+ * @typedef {RunOptions & object} RunContext
+ * @property {string} id
+ * @property {string} url
+ * @property {Record<string, string> | undefined} headers
+ * @property {RequestInit['credentials'] | undefined} credentials
+ * @property {Store} store
+ * @property {(type: string, extra?: Record<string, unknown>) => void} emit 发出一个 Worker 事件，即 `post({ type, id, ...extra })`
+ * @property {() => number} now 单调时钟，真实实现是 `performance.now()`
+ * @property {(ms: number, signal?: AbortSignal) => Promise<void>} sleep 可被 `signal` 中止的等待，中止时以 `signal.reason` reject
+ * @property {(fn: () => void, ms: number) => unknown} setTimer 一次性定时器，返回句柄
+ * @property {(id: unknown) => void} clearTimer
+ * @property {typeof fetch} fetchImpl
+ */
+
+/**
+ * 任务记录。`tasks` store 里存的只有元数据，不含 blob；
+ * `chunks` 只在运行期附着在内存里的记录上，不落库。
+ *
+ * @typedef {object} TaskRecord
+ * @property {1} version 记录结构的版本
+ * @property {string} id
+ * @property {string} fileName
+ * @property {number | null} fileSize 字节数；新建时未传则为 `null`，首个成功响应后写入
+ * @property {number} chunkSize 任务参数，全程不变；规划粒度正常情况下等于它
+ * @property {FileSystemFileHandle} fileHandle 续传时用
+ * @property {boolean} owned 目标文件当前的内容（如果有）是本库写入的；只从假变真
+ * @property {number} mergedSize 已确认写入文件的字节数
+ * @property {number} createdAt
+ * @property {number} updatedAt 最近一次合并、重置或确定大小的时间
+ * @property {ChunkRecord[]} [chunks] 仅运行期：按 `start` 升序、两两不重叠的分片
+ */
+
+/**
+ * 一个已落库的分片。`end` 是闭区间的右端点，以服务器 `Content-Range` 的实际范围为准。
+ *
+ * @typedef {object} ChunkRecord
+ * @property {number} start
+ * @property {number} end
+ * @property {Blob} blob 大小恒等于 `end - start + 1`
+ * @property {number} updatedAt
+ */
+
+/**
+ * `downloadChunk()` 的返回值，`start`、`end` 是实际拿到的闭区间。
+ * `total` 在被接受的路径上总是一个非负整数；`end` 为 `-1` 表示没有分片（空文件）。
+ *
+ * @typedef {object} Chunk
+ * @property {Blob} blob
+ * @property {number} start
+ * @property {number} end
+ * @property {number} total
+ */
+
+/**
+ * `parseContentRange()` 的返回值。
+ *
+ * @typedef {object} ContentRange
+ * @property {number | null} start 416 响应里范围位置写的是星号时为 `null`
+ * @property {number | null} end 同上
+ * @property {number | null} total complete-length 为星号时为 `null`
+ */
+
+/**
+ * 一次 `apply()` 要原子执行的改动。各字段可以任意组合。
+ *
+ * @typedef {object} StoreChanges
+ * @property {TaskRecord} [putTask] 写入或替换一条任务记录（`chunks` 不落库）
+ * @property {string} [deleteTaskId] 删除一条任务记录
+ * @property {(ChunkRecord & { id: string })[]} [putChunks] 写入分片记录
+ * @property {{ id: string, start: number }[]} [deleteChunks] 按主键删除分片记录
+ * @property {string} [deleteChunksOf] 按主键范围删除某个任务的全部分片
+ */
+
+/**
+ * `storage.js` 的 `createStore()` 的返回值。任何失败都抛 `DownloadError('ERR_STORAGE')`。
+ *
+ * @typedef {object} Store
+ * @property {(id: string) => Promise<TaskRecord | undefined>} getTask
+ * @property {() => Promise<TaskRecord[]>} listTasks 按 `createdAt` 升序，相同按 `id`
+ * @property {(id: string) => Promise<ChunkRecord[]>} getChunks 按 `start` 升序
+ * @property {(changes: StoreChanges) => Promise<void>} apply 在单个 readwrite 事务里原子执行
+ */
+
+/**
+ * 文件句柄在非标准成员上的补充类型。`queryPermission`、`requestPermission` 和句柄自己的 `remove`
+ * 在 Chromium 里可用，但 lib.dom 没有声明；用到时把 `FileSystemFileHandle` 断言成它。
+ * 三个成员都按可能缺失处理，调用前要判断。
+ *
+ * @typedef {FileSystemFileHandle & {
+ *   queryPermission?: (descriptor: { mode: string }) => Promise<PermissionState>,
+ *   requestPermission?: (descriptor: { mode: string }) => Promise<PermissionState>,
+ *   remove?: (options?: object) => Promise<void>,
+ * }} PermFileHandle
+ */
+
+/**
+ * `start` 命令里的 `task`：使用方的原始字段，加上 manager 算出的 `fileHandle` 与 `owned`。
+ * 7 个运行参数保持使用方给的原始值，没传的键不存在。
+ *
+ * @typedef {DownloadTask & { fileHandle: FileSystemFileHandle, owned: boolean }} StartTask
+ */
+
+/**
+ * `start` 命令的载荷。填默认值的解析只发生在 Worker 的 `prepare` 里。
+ *
+ * @typedef {object} StartPayload
+ * @property {StartTask} task
+ * @property {RunOptionDefaults} defaults 即 `manager.defaults`
+ */
+
+/**
+ * 一次运行的结局，`RunEntry.done` 的 resolve 值。`completed` 带最终快照，`paused`、`error` 带结束时的快照。
+ *
+ * @typedef {object} RunOutcome
+ * @property {'completed' | 'paused' | 'error' | 'cancelled' | 'not-started' | 'crashed'} outcome
+ * @property {TaskInfo} [task]
+ */
+
+/**
+ * 运行中任务表的一个条目，`start` 一进入就登记完整。
+ *
+ * @typedef {object} RunEntry
+ * @property {string} id
+ * @property {AbortController} controller 中止原因只有 `'pause'`、`'cancel'`、`'stall'` 三种
+ * @property {Promise<RunOutcome>} done 永不 reject，由 `settle` resolve
+ * @property {(outcome: RunOutcome) => void} settle
+ * @property {(() => void) | null} release 任务锁的释放函数，取到锁后赋值，没取到为 `null`
+ * @property {boolean} handover 锁已经交给正在等待的 `cancel` 命令
+ */
+
+/* -------------------------------- 跨线程消息 -------------------------------- */
+
+/**
+ * @typedef {'start' | 'pause' | 'cancel' | 'list' | 'get'} CommandType
+ */
+
+/**
+ * 错误对象跨线程时的形状。只带这五个字段，`cause`、`name`、`stack` 都不跨线程。
+ *
+ * @typedef {object} SerializedError
+ * @property {string} code
+ * @property {string} message
+ * @property {number} [httpStatus]
+ * @property {number} [expectedSize]
+ * @property {number} [actualSize]
+ */
+
+/**
+ * 主线程 → Worker 的请求，形如 `{ type, requestId, ...payload }`。
+ *
+ * @typedef {object} RequestMessage
+ * @property {CommandType} type
+ * @property {number} requestId
+ * @property {StartTask} [task] 仅 `start`
+ * @property {RunOptionDefaults} [defaults] 仅 `start`
+ * @property {string} [id] `pause`、`cancel`、`get` 的任务 id
+ * @property {boolean} [removeFile] 仅 `cancel`
+ */
+
+/**
+ * Worker → 主线程的应答。成功时带 `result`，失败时带 `error`。
+ * `requestId` 为 `null` 只出现在「无法反序列化的请求得到的 `ERR_PROTOCOL` 应答」上。
+ *
+ * @typedef {object} ReplyMessage
+ * @property {'reply'} type
+ * @property {number | null} requestId
+ * @property {boolean} ok
+ * @property {unknown} [result]
+ * @property {SerializedError} [error]
+ */
+
+/**
+ * Worker → 主线程的事件。`paused` 带 `reason` 与可选的 `error`，`cancelled` 带 `fileRemoved`。
+ * 每次运行有且只有一个终态事件（`completed`、`paused`、`cancelled`、`error`）。
+ *
+ * @typedef {object} WorkerEventMessage
+ * @property {'progress' | 'completed' | 'paused' | 'cancelled' | 'error'} type
+ * @property {string} id
+ * @property {TaskInfo} [task]
+ * @property {'user' | 'error'} [reason]
+ * @property {SerializedError} [error]
+ * @property {boolean} [fileRemoved]
+ */
+
+/**
+ * Worker 状态机失控时的通知，连同仍登记为运行中的任务 id。
+ *
+ * @typedef {object} CrashNotice
+ * @property {'crash'} type
+ * @property {string[]} ids
+ * @property {SerializedError} error
+ */
+
+/* --------------------------- 两个共用小工具的返回类型 --------------------------- */
+
+/**
+ * `protocol.js` 的 `createRequestTracker()` 的返回值。
+ *
+ * @typedef {object} RequestTracker
+ * @property {(type: CommandType) => { requestId: number, promise: Promise<unknown> }} issue 登记一个请求并启动超时计时；应答成功时 resolve `result`，失败时 reject `DownloadError`
+ * @property {(reply: ReplyMessage) => boolean} settle 交一条应答：在途请求就此结束；已超时的请求删掉登记并交给 `onLateReply`。返回是否匹配到了登记
+ * @property {(error: unknown) => void} rejectAll 让全部在途请求（含已超时、仍登记的）以 `error` reject
+ * @property {number} size 已登记、尚未被应答或撤销的请求数，含已超时的
+ * @property {((type: CommandType, reply: ReplyMessage) => void) | null} onLateReply 迟到应答的处理器
+ */
+
+/**
+ * 运行中请求在跟踪器里的登记。
+ *
+ * @typedef {object} PendingRequest
+ * @property {CommandType} type
+ * @property {number} requestId
+ * @property {(result: unknown) => void} resolve
+ * @property {(error: unknown) => void} reject
+ * @property {boolean} timedOut 已经因超时被 reject；登记保留到迟到的应答到达
+ * @property {unknown} timer 超时定时器的句柄；没有计时或已经触发时为 `null`
+ */
+
+/**
+ * `emitter.js` 的 `createEmitter()` 的返回值。
+ *
+ * @typedef {object} Emitter
+ * @property {(event: string, listener: (payload: unknown) => void) => () => void} on 订阅，返回取消监听的函数
+ * @property {(event: string, listener: (payload: unknown) => void) => void} off
+ * @property {(event: string, payload?: unknown) => void} emit 同步按注册顺序调用；listener 抛错不中断 `emit`、不传播给调用方
+ * @property {() => void} clear 清空全部监听
+ */
