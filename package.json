@@ -1,0 +1,53 @@
+{
+  "name": "large-file-download-in-web",
+  "version": "0.1.0",
+  "description": "Resumable large file download for the web: ranged parallel fetch in a Worker, IndexedDB checkpoints, direct-to-disk via File System Access API",
+  "license": "MIT",
+  "author": "Lption",
+  "type": "module",
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./worker": "./src/worker/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=20.3"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+ssh://git@github.com/Lption/large-file-download-in-web.git"
+  },
+  "sideEffects": false,
+  "scripts": {
+    "test": "ls tests/*.test.js && node --test tests/*.test.js",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "typecheck": "tsc -p jsconfig.json",
+    "check": "npm run lint && npm run format:check && npm run typecheck && npm run test",
+    "check:bundler": "rm -f .tmp/large-file-download-in-web-*.tgz && mkdir -p .tmp && npm pack --pack-destination .tmp && cd examples/vite && npm install --no-save --no-audit --no-fund ../../.tmp/large-file-download-in-web-*.tgz && node ../../node_modules/vite/bin/vite.js build && node ../../scripts/check-worker-bundle.mjs dist",
+    "example": "node examples/vanilla/server.mjs"
+  },
+  "prettier": {
+    "singleQuote": true,
+    "semi": false
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.5",
+    "@types/node": "^22.20.8",
+    "eslint": "^9.39.4",
+    "eslint-config-prettier": "^10.2.0",
+    "fake-indexeddb": "^6.2.9",
+    "globals": "^16.5.0",
+    "prettier": "^3.10.3",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.8"
+  }
+}

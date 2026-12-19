@@ -1,0 +1,10 @@
+node_modules/
+coverage/
+.tmp/
+examples/vite/dist/
+examples/vite/package-lock.json
+*.tgz
+.DS_Store
+.idea/
+.vscode/
+*.log

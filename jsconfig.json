@@ -1,0 +1,22 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "allowJs": true,
+    "checkJs": true,
+    "maxNodeModuleJsDepth": 0,
+    "noEmit": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "types": ["node"]
+  },
+  "include": [
+    "src/**/*.js",
+    "tests/**/*.js",
+    "examples/vanilla/**/*.js",
+    "examples/vanilla/**/*.mjs"
+  ],
+  "exclude": ["node_modules", ".tmp", "examples/vite"]
+}
