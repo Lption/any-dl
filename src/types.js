@@ -156,6 +156,15 @@ export {}
  */
 
 /**
+ * 一个闭区间 `[start, end]`，两端都是字节偏移，恒有 `start <= end`。
+ * 规划出来的待下载区间用它表示；已落库的分片（`ChunkRecord`）在区间运算里也当它用。
+ *
+ * @typedef {object} ByteRange
+ * @property {number} start
+ * @property {number} end
+ */
+
+/**
  * 一个已落库的分片。`end` 是闭区间的右端点，以服务器 `Content-Range` 的实际范围为准。
  *
  * @typedef {object} ChunkRecord
