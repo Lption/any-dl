@@ -214,8 +214,8 @@ export function createStore(db, { keyRange = globalThis.IDBKeyRange } = {}) {
           })
         }
         if (changes.putTask !== undefined) {
-          // 只写这 9 个影响数据布局的字段：运行期附着的 `chunks`、调用方顺手挂在记录上的其它字段
-          // （例如带鉴权的 `url`）都不落库
+          // 只写方案 3.3 列出的 10 个影响数据布局的字段：运行期附着的 `chunks`、调用方顺手挂在
+          // 记录对象上的其它字段（例如带签名的 `url`、`headers`）都不落库
           const record = changes.putTask
           tasks.put({
             version: record.version,
