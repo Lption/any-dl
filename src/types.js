@@ -120,10 +120,10 @@ export {}
  */
 
 /**
- * 一次运行的上下文：`prepare` 解析好的运行参数，加上注入的依赖和回调。
+ * 一次运行里注入的依赖和回调，即 `RunContext` 里 7 个运行参数之外的部分。
  * 时钟、等待、定时器都以参数注入，测试里换成假的。
  *
- * @typedef {RunOptions & object} RunContext
+ * @typedef {object} RunDeps
  * @property {string} id
  * @property {string} url
  * @property {Record<string, string> | undefined} headers
@@ -135,6 +135,12 @@ export {}
  * @property {(fn: () => void, ms: number) => unknown} setTimer 一次性定时器，返回句柄
  * @property {(id: unknown) => void} clearTimer
  * @property {typeof fetch} fetchImpl
+ */
+
+/**
+ * 一次运行的上下文：`prepare` 解析好的运行参数，加上注入的依赖和回调。
+ *
+ * @typedef {RunOptions & RunDeps} RunContext
  */
 
 /**

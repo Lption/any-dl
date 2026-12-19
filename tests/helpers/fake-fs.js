@@ -1,6 +1,6 @@
 /**
- * 假的文件句柄：`getFile`、`createWritable`、`remove` 都可观察、可注入失败。
- * `merge.js` 的测试用它当目标文件，Worker 侧的其它测试也用它。
+ * 假的文件句柄：`getFile`、`createWritable`、`remove` 都可观察、可注入失败，也可以被挂住。
+ * `merge.js` 和 `core.js` 的测试用它当目标文件。
  *
  * `createWritable()` 照 Chromium 的「交换文件」语义：写入先落在草稿里，`close()` 时才替换磁盘上的内容，
  * `abort()` 则全部丢弃。所以写盘中途失败时，磁盘上的文件原样不动。
@@ -18,6 +18,14 @@
  */
 
 /**
+ * `hold()` 的返回值。
+ *
+ * @typedef {object} FakeFsHold
+ * @property {Promise<void>} entered 被挂住的那次调用到来时 resolve
+ * @property {() => void} release 放行
+ */
+
+/**
  * 假文件的控制面。
  *
  * @typedef {object} FakeFile
@@ -29,6 +37,7 @@
  * @property {() => string[]} log 日志里的方法名序列
  * @property {Record<string, Error>} fail 让某个方法以这个错误 reject；每次调用时读取，删掉即恢复
  * @property {Record<string, Error>} throwSync 让某个方法同步抛出这个错误
+ * @property {(method: string) => FakeFsHold} hold 挂住某个方法的下一次调用，直到放行；用来把一次写盘停在中途
  */
 
 /**
@@ -57,6 +66,9 @@ export function createFakeFile(options = {}) {
   const fail = {}
   /** @type {Record<string, Error>} */
   const throwSync = {}
+  /** 被挂住的方法：`hold()` 放进来的门，每个方法至多一道，只拦下一次调用 */
+  /** @type {Record<string, { entered: () => void, gate: Promise<void> }>} */
+  const gates = {}
 
   /**
    * 调用一进来就记日志。`throwSync` 必须在调用当场抛出，所以它在任何 `await` 之前。
@@ -71,7 +83,7 @@ export function createFakeFile(options = {}) {
   }
 
   /**
-   * 注入的失败在前，真正的行为在后。
+   * 注入的失败在前，挂住的调用停在门口，真正的行为在后。
    *
    * @template T
    * @param {string} method
@@ -80,7 +92,34 @@ export function createFakeFile(options = {}) {
    */
   async function through(method, body) {
     if (fail[method]) throw fail[method]
+    const gate = gates[method]
+    if (gate) {
+      delete gates[method]
+      gate.entered()
+      await gate.gate
+    }
     return body()
+  }
+
+  /**
+   * 挂住某个方法的下一次调用。
+   *
+   * @param {string} method
+   * @returns {FakeFsHold}
+   */
+  function hold(method) {
+    /** @type {() => void} */
+    let enter = () => {}
+    /** @type {() => void} */
+    let open = () => {}
+    const entered = new Promise((resolve) => {
+      enter = () => resolve(undefined)
+    })
+    const gate = new Promise((resolve) => {
+      open = () => resolve(undefined)
+    })
+    gates[method] = { entered: enter, gate }
+    return { entered, release: open }
   }
 
   const notFound = () =>
@@ -178,5 +217,6 @@ export function createFakeFile(options = {}) {
     log: () => calls.map((call) => call.method),
     fail,
     throwSync,
+    hold,
   }
 }

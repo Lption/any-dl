@@ -55,6 +55,7 @@
  * @property {number} [failStatus] 默认 500
  * @property {number} [failEvery] 每 N 个请求里第 N 个断开连接：`fetch` 以 `TypeError` 拒绝
  * @property {'headers' | 'body'} [stall] `'headers'`：不回响应头；`'body'`：回完响应头、发出第一块之后不再发送
+ * @property {number[]} [stallStarts] 只让 `Range` 起点在其中的请求这样停住（同 `'body'`），用来把请求留在在途
  * @property {{ bytes: number, everyMs: number }} [drip] 慢速发送，含义同 `ResponsePlan.drip`
  * @property {FakeClock} [clock] 用 `drip` 时必须给
  */
@@ -274,14 +275,14 @@ export function createFakeServer(content, options = {}) {
       start + (options.maxRange ?? Infinity) - 1,
     )
     const slice = content.subarray(start, last + 1)
+    // 停在响应体上：发一块就不再发送，请求一直留在在途，直到 `signal` 中止
+    const stalling =
+      options.stall === 'body' || options.stallStarts?.includes(start)
     return respond({
       status: 206,
       headers: { 'Content-Range': `bytes ${start}-${last}/${content.length}` },
-      chunks:
-        options.stall === 'body'
-          ? [slice.subarray(0, 1), slice.subarray(1)]
-          : [slice],
-      stallAfter: options.stall === 'body' ? 1 : undefined,
+      chunks: stalling ? [slice.subarray(0, 1), slice.subarray(1)] : [slice],
+      stallAfter: stalling ? 1 : undefined,
       signal,
       ...slow,
     })

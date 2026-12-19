@@ -1,0 +1,1173 @@
+/**
+ * 下载核心：一台状态机。`start` 分成 `prepare`（应答之前）与 `run`（应答之后）两段，
+ * `run` 一批一批地请求区间、逐片落库，队列排空时合并写盘，全部写完删除记录。
+ *
+ * 应答之前的失败直接回复错误；应答之后的一切问题只走事件，每次运行有且只有一个终态事件。
+ * 运行中的任务登记在一张表里，`pause`/`cancel` 靠中止它的信号并等待它的结局。
+ *
+ * `fetch`、时钟、等待、定时器、发消息都以参数注入；本模块不碰 `self`，
+ * Web Locks 也只经 `deps.locks` 这一个入口使用。
+ */
+
+import { CONSTANTS, resolveRunOptions } from '../defaults.js'
+import { DownloadError, toDownloadError } from '../errors.js'
+import { isCommand, serializeError } from '../protocol.js'
+import { pendingRanges } from './ranges.js'
+import { downloadChunk } from './chunk.js'
+import { flush, removeTargetFile } from './merge.js'
+
+/** @typedef {import('../types.js').ByteRange} ByteRange */
+/** @typedef {import('../types.js').Chunk} Chunk */
+/** @typedef {import('../types.js').ChunkRecord} ChunkRecord */
+/** @typedef {import('../types.js').RequestMessage} RequestMessage */
+/** @typedef {import('../types.js').RunContext} RunContext */
+/** @typedef {import('../types.js').RunOptionDefaults} RunOptionDefaults */
+/** @typedef {import('../types.js').RunOptions} RunOptions */
+/** @typedef {import('../types.js').RunEntry} RunEntry */
+/** @typedef {import('../types.js').RunOutcome} RunOutcome */
+/** @typedef {import('../types.js').StartTask} StartTask */
+/** @typedef {import('../types.js').Store} Store */
+/** @typedef {import('../types.js').StoreChanges} StoreChanges */
+/** @typedef {import('../types.js').TaskInfo} TaskInfo */
+/** @typedef {import('../types.js').TaskRecord} TaskRecord */
+
+/**
+ * `createCore()` 的依赖。除了 `store` 与 `post`，其余都可以省略，省略时用 Worker 全局的真实实现。
+ *
+ * @typedef {object} CoreDeps
+ * @property {Store} store
+ * @property {LockManager | null} [locks] 没有 Web Locks 时传 `null`，只剩标签页内防护
+ * @property {typeof fetch} [fetchImpl]
+ * @property {() => number} [now]
+ * @property {(ms: number, signal?: AbortSignal) => Promise<void>} [sleep] 可被中止的等待，中止时以 `signal.reason` reject
+ * @property {(fn: () => void, ms: number) => unknown} [setTimer] 一次性定时器，返回句柄
+ * @property {(id: unknown) => void} [clearTimer]
+ * @property {(message: object) => void} post 向主线程发消息（应答与事件）
+ */
+
+/**
+ * `createCore()` 的返回值。
+ *
+ * @typedef {object} Core
+ * @property {(message: unknown) => void} handleMessage 同步返回；应答与事件都经 `deps.post` 发出
+ * @property {() => string[]} getRunningIds 仍登记为运行中的任务 id，含 `prepare` 阶段的
+ */
+
+/**
+ * `prepare()` 的返回值。
+ *
+ * @typedef {object} Prepared
+ * @property {TaskRecord} record 这次运行用的内存记录，已带上分片
+ * @property {boolean} resumed 接上了一条已有的记录
+ * @property {boolean} reset 记录因为文件大小变了而被重置
+ * @property {RunOptions} runOptions 填好默认值的运行参数；`chunkSize` 与 `record.chunkSize` 一致
+ */
+
+/**
+ * 一批区间跑完的结果。`fatal`、`nonRetryable`、`aborting` 各是这一类里第一个出现的错误。
+ *
+ * @typedef {object} BatchOutcome
+ * @property {number} succeeded 落库成功的分片数
+ * @property {ByteRange[]} failedRanges 可重试的失败，放回队尾
+ * @property {DownloadError | null} fatal 致命的响应错误，或本模块自己的异常
+ * @property {DownloadError | null} nonRetryable 不可重试的 HTTP 状态
+ * @property {DownloadError | null} aborting 分片落库失败（`ERR_STORAGE`）
+ * @property {DownloadError | null} lastError 最后一个可重试的失败，暂停时作为原因上报
+ */
+
+/**
+ * 一次运行怎么结束的，由 `run` 的终态映射决定；终态事件在 try 之外按它发出。
+ *
+ * @typedef {object} Ending
+ * @property {'completed' | 'paused' | 'error' | 'cancelled'} kind
+ * @property {TaskInfo} [task] 结束时的快照（`cancelled` 没有）
+ * @property {'user' | 'error'} [reason] 仅 `paused`
+ * @property {DownloadError} [error] `paused` 且 `reason` 为 `'error'` 时，以及 `error`
+ */
+
+/**
+ * 一次运行里跨批次的可变状态。
+ *
+ * @typedef {object} RunState
+ * @property {ByteRange[] | null} queue `null` 表示下一轮要重新规划
+ * @property {DownloadError | null} lastError 最后一个可重试的失败
+ * @property {number} lastProgressAt 最近一次前进的时刻：有字节到达、有分片落库时刷新
+ */
+
+/**
+ * 中止同批其余请求的响应错误：换一个区间再试也不会有不同结果，在途的请求没有意义了。
+ * 其中 `ERR_SIZE_MISMATCH` 以 `paused` 结束（记录重置成新的大小），其余以 `error` 结束。
+ */
+const BATCH_ABORTING = new Set([
+  'ERR_RANGE_NOT_SUPPORTED',
+  'ERR_SIZE_MISMATCH',
+  'ERR_BAD_RESPONSE',
+  'ERR_SIZE_UNKNOWN',
+])
+
+/** 以 `error` 终态结束的错误码：不改服务器或参数，`resume()` 也不会成功 */
+const ERROR_TERMINAL = new Set([
+  'ERR_RANGE_NOT_SUPPORTED',
+  'ERR_BAD_RESPONSE',
+  'ERR_SIZE_UNKNOWN',
+  'ERR_INCOMPLETE',
+])
+
+/**
+ * 发事件失败的标记。Worker 连事件都发不出去，属于状态机失控：不让它被归成某个任务的错误，
+ * 原样抛出去（`cause` 里是原始错误），由入口按崩溃处理。
+ *
+ * @extends {Error}
+ */
+class PostingError extends Error {
+  /** @param {unknown} cause */
+  constructor(cause) {
+    super('Posting a worker event failed', { cause })
+    this.name = 'PostingError'
+  }
+}
+
+/**
+ * 真实的可中止等待：到点 resolve；`signal` 中止时以中止原因 reject，和 `fetch` 被中止时一致。
+ *
+ * @param {number} ms
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<void>}
+ */
+function realSleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    if (signal) {
+      if (signal.aborted) onAbort()
+      else signal.addEventListener('abort', onAbort, { once: true })
+    }
+  })
+}
+
+/** 缓冲里还没写盘的字节数 */
+function bufferedSize(/** @type {ChunkRecord[]} */ chunks) {
+  return chunks.reduce((sum, chunk) => sum + chunk.blob.size, 0)
+}
+
+/**
+ * 一个范围作为 `record` 的新分片是否满足不变量 I2 的边界条件（与相邻分片的重叠另算）。
+ *
+ * @param {TaskRecord} record
+ * @param {number} start
+ * @param {number} end
+ * @param {number} size
+ * @returns {boolean}
+ */
+function withinBounds(record, start, end, size) {
+  return (
+    Number.isSafeInteger(start) &&
+    Number.isSafeInteger(end) &&
+    start >= record.mergedSize &&
+    end >= start &&
+    size === end - start + 1 &&
+    (record.fileSize === null || end <= record.fileSize - 1)
+  )
+}
+
+/** `get` 命令用的完整快照：`TaskInfo` 加上目标文件句柄与 `owned` */
+/** @typedef {TaskInfo & Partial<Pick<TaskRecord, 'fileHandle' | 'owned'>>} TaskDetail */
+
+/**
+ * 任务快照。`bufferedSize` 由分片现算，`updatedAt` 取任务记录与最后一片的较大者。
+ * `withHandle` 时附带 `fileHandle` 与 `owned`，只有 Worker 内部的 `get` 命令用得到。
+ *
+ * @param {TaskRecord} record
+ * @param {{ withHandle?: boolean }} [options]
+ * @returns {TaskDetail}
+ */
+export function toTaskInfo(record, { withHandle = false } = {}) {
+  const chunks = record.chunks ?? []
+  const last = chunks[chunks.length - 1]
+  /** @type {TaskInfo} */
+  const info = {
+    id: record.id,
+    fileName: record.fileName,
+    fileSize: record.fileSize,
+    chunkSize: record.chunkSize,
+    mergedSize: record.mergedSize,
+    bufferedSize: bufferedSize(chunks),
+    loaded: record.mergedSize + bufferedSize(chunks),
+    createdAt: record.createdAt,
+    updatedAt: last
+      ? Math.max(record.updatedAt, last.updatedAt)
+      : record.updatedAt,
+  }
+  if (withHandle) {
+    return { ...info, fileHandle: record.fileHandle, owned: record.owned }
+  }
+  return info
+}
+
+/**
+ * `start` 的前半段：读记录、做校验、决定是续传还是重置。在应答之前调用，
+ * 任何失败都直接回复给使用方（`ERR_INVALID_TASK` 或 `ERR_STORAGE`）。
+ *
+ * 续传不能改分片大小：一致性比较只看使用方传入的原始 `task.chunkSize`，不拿填过默认值的值去比。
+ * 通过之后一律用 `record.chunkSize` 规划。
+ *
+ * @param {Store} store
+ * @param {StartTask} task
+ * @param {{ defaults?: RunOptionDefaults, now: () => number }} options
+ * @returns {Promise<Prepared>}
+ * @throws {DownloadError}
+ */
+export async function prepare(store, task, { defaults, now }) {
+  // 非法的运行参数在这里就拦下。它只读取 7 个运行参数的键，整个 task 传进去无妨
+  const runOptions = resolveRunOptions(task, defaults)
+  if (
+    task.fileSize != null &&
+    !(Number.isSafeInteger(task.fileSize) && task.fileSize >= 0)
+  ) {
+    throw new DownloadError(
+      'ERR_INVALID_TASK',
+      `fileSize must be a non-negative integer, got ${task.fileSize}`,
+    )
+  }
+
+  // 下载地址不进记录：新建和续传都必须重新给，缺了就没有请求可发
+  if (!task.url) {
+    throw new DownloadError(
+      'ERR_INVALID_TASK',
+      'A task needs the url to download from',
+    )
+  }
+
+  const stored = await store.getTask(task.id)
+  if (stored === undefined) {
+    if (!task.fileName || !task.fileHandle) {
+      throw new DownloadError(
+        'ERR_INVALID_TASK',
+        'A new task needs fileName and fileHandle',
+      )
+    }
+    const at = now()
+    /** @type {TaskRecord} */
+    const record = {
+      version: 1,
+      id: task.id,
+      fileName: task.fileName,
+      fileSize: task.fileSize ?? null,
+      chunkSize: runOptions.chunkSize,
+      fileHandle: task.fileHandle,
+      // 拿不准时不删文件：使用方没有明确说文件归本库所有，就按不是处理
+      owned: task.owned === true,
+      mergedSize: 0,
+      createdAt: at,
+      updatedAt: at,
+      chunks: [],
+    }
+    await store.apply({ putTask: record })
+    return { record, resumed: false, reset: false, runOptions }
+  }
+
+  if (task.chunkSize != null && task.chunkSize !== stored.chunkSize) {
+    throw new DownloadError(
+      'ERR_INVALID_TASK',
+      `chunkSize cannot change when resuming: the record uses ${stored.chunkSize}, got ${task.chunkSize}`,
+    )
+  }
+
+  // 载入即校验：不带着坏记录运行
+  const chunks = await store.getChunks(task.id)
+  let previousEnd = stored.mergedSize - 1
+  for (const chunk of chunks) {
+    if (
+      !withinBounds(stored, chunk.start, chunk.end, chunk.blob.size) ||
+      chunk.start <= previousEnd
+    ) {
+      throw new DownloadError(
+        'ERR_STORAGE',
+        `The stored chunks of task ${task.id} violate the invariants and cannot be resumed`,
+      )
+    }
+    previousEnd = chunk.end
+  }
+
+  let reset = false
+  /** @type {Partial<TaskRecord>} */
+  const changes = {}
+  if (stored.fileSize === null && task.fileSize != null) {
+    // 上一次在推断出大小之前就停了，本来就没有进度：只是填入大小，不算重置
+    changes.fileSize = task.fileSize
+    changes.updatedAt = now()
+  } else if (
+    task.fileSize != null &&
+    stored.fileSize != null &&
+    task.fileSize !== stored.fileSize
+  ) {
+    // 文件被重新生成了：进度全部作废，`owned` 不变
+    reset = true
+    changes.fileSize = task.fileSize
+    changes.mergedSize = 0
+    changes.chunks = []
+    changes.updatedAt = now()
+  }
+  /** @type {TaskRecord} */
+  let record = { ...stored, chunks }
+  if (Object.keys(changes).length > 0) {
+    record = { ...record, ...changes }
+    await store.apply(
+      reset
+        ? { putTask: record, deleteChunksOf: task.id }
+        : { putTask: record },
+    )
+  }
+  return {
+    record,
+    resumed: true,
+    reset,
+    runOptions: { ...runOptions, chunkSize: record.chunkSize },
+  }
+}
+
+/**
+ * 新分片在 `record.chunks` 里的下标：第一片 `start` 不小于它的位置。
+ *
+ * @param {TaskRecord} record
+ * @param {number} start
+ * @returns {number}
+ */
+function insertionIndex(record, start) {
+  const chunks = record.chunks ?? []
+  let index = 0
+  while (index < chunks.length && chunks[index].start < start) index++
+  return index
+}
+
+/**
+ * 每条记录上排着队的入账。同一批的分片几乎同时下完，而「校验 → 落库 → 写回内存」必须一片一片来：
+ * 并发的两片各自照着落库之前的旧状态算新值，后写的会把先写的冲掉。
+ * 键是运行期内存里的记录对象，运行结束、没人再引用它时队列随之回收。
+ *
+ * @type {WeakMap<TaskRecord, Promise<void>>}
+ */
+const commitQueue = new WeakMap()
+
+/**
+ * 把 `downloadChunk()` 拿到的一片入账：校验不变量 I2，落库，成功之后才改内存里的 `record`。
+ *
+ * 首个成功的响应同时确定文件大小：`record.fileSize` 为 `null` 时把 `chunk.total` 写进去并落库。
+ * 空文件的探测响应给出的是空分片（`end` 为 `-1`）：没有内容可入账，只确定大小。
+ *
+ * 同一条记录上的入账排队执行，先下完的先入账；排队的先后不影响任何一片的成败。
+ *
+ * @param {Store} store
+ * @param {TaskRecord} record
+ * @param {Chunk} chunk
+ * @param {() => number} now
+ * @returns {Promise<void>}
+ * @throws {DownloadError} 分片不合规抛 `ERR_BAD_RESPONSE`（致命，不落库）；落库失败抛 `ERR_STORAGE`（内存不变）
+ */
+export function acceptChunk(store, record, chunk, now) {
+  const queued = (commitQueue.get(record) ?? Promise.resolve()).then(() =>
+    persistChunk(store, record, chunk, now),
+  )
+  commitQueue.set(
+    record,
+    queued.then(
+      () => {},
+      () => {},
+    ),
+  )
+  return queued
+}
+
+/**
+ * 一片分片的入账本身，不与同记录的其它入账并发。
+ *
+ * @param {Store} store
+ * @param {TaskRecord} record
+ * @param {Chunk} chunk
+ * @param {() => number} now
+ * @returns {Promise<void>}
+ * @throws {DownloadError}
+ */
+async function persistChunk(store, record, chunk, now) {
+  const { start, end, blob, total } = chunk
+  const probing = record.fileSize === null
+  const empty = blob.size === 0
+  const bad = (/** @type {string} */ detail) =>
+    new DownloadError(
+      'ERR_BAD_RESPONSE',
+      `Chunk ${start}-${end} of task ${record.id} ${detail}`,
+    )
+
+  /** @type {ChunkRecord} */
+  const inserted = { start, end, blob, updatedAt: now() }
+  // 新分片在 `record.chunks` 里的下标：第一片 `start` 不小于它的位置
+  const index = empty ? 0 : insertionIndex(record, start)
+  if (empty) {
+    if (!probing || total !== 0 || start !== 0 || end !== -1) {
+      throw bad('is empty, but the file is not known to be empty')
+    }
+  } else if (!withinBounds(record, start, end, blob.size)) {
+    throw bad('is out of range')
+  } else {
+    // 分片按 start 升序、两两不重叠：它必须落在相邻两片之间的空隙里
+    const before = record.chunks?.[index - 1]
+    const after = record.chunks?.[index]
+    if ((before && before.end >= start) || (after && after.start <= end)) {
+      throw bad('overlaps a chunk that is already buffered')
+    }
+  }
+  if (probing && !(Number.isSafeInteger(total) && total >= 0)) {
+    throw bad(`reports an invalid file size of ${total}`)
+  }
+
+  // 构造新值 → 落库 → 写回内存。落库失败时内存里的记录原样不动
+  const chunks = record.chunks ?? []
+  /** @type {TaskRecord} */
+  const next = {
+    ...record,
+    fileSize: probing ? total : record.fileSize,
+    chunks: empty
+      ? [...chunks]
+      : [...chunks.slice(0, index), inserted, ...chunks.slice(index)],
+    // 确定大小也算记录的一次变动
+    updatedAt: probing ? now() : record.updatedAt,
+  }
+  /** @type {StoreChanges} */
+  const changes = {}
+  if (!empty) changes.putChunks = [{ id: record.id, ...inserted }]
+  if (probing) changes.putTask = next
+  await store.apply(changes)
+  Object.assign(record, next)
+}
+
+/**
+ * 一批区间并发请求，逐片落库。
+ *
+ * 同批的请求共用一个 `batchAbort`：致命的响应错误和落库失败会把同批其余请求一并中止；
+ * 不可重试的 HTTP 状态不中止它们，让已经下载中的分片下完并落库，进度不丢。
+ *
+ * @param {TaskRecord} record
+ * @param {ByteRange[]} batch
+ * @param {RunContext} ctx
+ * @param {AbortSignal} signal
+ * @param {RunState} state
+ * @param {(type: string, extra: Record<string, unknown>) => void} emit
+ * @returns {Promise<BatchOutcome>}
+ * @throws {PostingError} 事件发不出去：不让它混进任何一类结局，由 `run` 按状态机失控处理
+ */
+async function runBatch(record, batch, ctx, signal, state, emit) {
+  const batchAbort = new AbortController()
+  /** @type {BatchOutcome} */
+  const outcome = {
+    succeeded: 0,
+    failedRanges: [],
+    fatal: null,
+    nonRetryable: null,
+    aborting: null,
+    lastError: null,
+  }
+  // 等同批全部落定再返回：某个请求连事件都发不出时，其余请求也要先被中止、收场
+  const settled = await Promise.allSettled(
+    batch.map(async (range) => {
+      try {
+        const chunk = await downloadChunk({
+          url: ctx.url,
+          headers: ctx.headers,
+          credentials: ctx.credentials,
+          range,
+          fileSize: record.fileSize,
+          signal: AbortSignal.any([signal, batchAbort.signal]),
+          maxRetries: ctx.maxRetries,
+          retryDelayMs: ctx.retryDelayMs,
+          idleTimeoutMs: ctx.idleTimeoutMs,
+          onBytes: () => {
+            state.lastProgressAt = ctx.now()
+          },
+          fetchImpl: ctx.fetchImpl,
+          sleep: ctx.sleep,
+          setTimer: ctx.setTimer,
+          clearTimer: ctx.clearTimer,
+        })
+        await acceptChunk(ctx.store, record, chunk, ctx.now)
+      } catch (error) {
+        if (error instanceof PostingError) {
+          batchAbort.abort()
+          throw error
+        }
+        // pause / cancel / stall，或同批别的请求遇到了致命错误、存储失败：这一片的结局不再重要
+        if (signal.aborted || batchAbort.signal.aborted) return
+        if (!(error instanceof DownloadError)) {
+          // 本模块自己的异常：当作致命，不让它带着坏状态继续跑
+          outcome.fatal ??= toDownloadError(error)
+          batchAbort.abort()
+        } else if (BATCH_ABORTING.has(error.code)) {
+          outcome.fatal ??= error
+          batchAbort.abort()
+        } else if (error.code === 'ERR_HTTP') {
+          outcome.nonRetryable ??= error
+        } else if (error.code === 'ERR_STORAGE') {
+          outcome.aborting ??= error
+          batchAbort.abort()
+        } else {
+          outcome.failedRanges.push(range)
+          outcome.lastError = error
+        }
+        return
+      }
+      outcome.succeeded++
+      state.lastProgressAt = ctx.now()
+      emit('progress', { task: toTaskInfo(record) })
+    }),
+  )
+  for (const result of settled) {
+    if (result.status === 'rejected') throw result.reason
+  }
+  return outcome
+}
+
+/**
+ * 文件已经完整：删掉任务记录和分片记录，返回 `completed` 的结局。
+ * 删记录失败不改变结果——文件是完整的；残留的记录下次 `list` 时会被清掉。
+ *
+ * @param {TaskRecord} record
+ * @param {RunContext} ctx
+ * @returns {Promise<Ending>}
+ */
+async function complete(record, ctx) {
+  const task = toTaskInfo(record)
+  try {
+    await ctx.store.apply({
+      deleteTaskId: record.id,
+      deleteChunksOf: record.id,
+    })
+  } catch {
+    // 见上
+  }
+  return { kind: 'completed', task }
+}
+
+/**
+ * `run` 的终态映射（方案 3.4.7）：把每种结束方式映射到唯一一个终态。
+ * `paused` 与 `error` 都保留记录，区别只在 `resume()` 有没有意义。
+ *
+ * @param {unknown} error
+ * @param {TaskRecord} record
+ * @param {RunContext} ctx
+ * @param {RunState} state
+ * @returns {Promise<Ending>}
+ */
+async function classify(error, record, ctx, state) {
+  if (error === 'pause') {
+    return { kind: 'paused', reason: 'user', task: toTaskInfo(record) }
+  }
+  if (error === 'cancel') return { kind: 'cancelled' }
+  const mapped =
+    error === 'stall'
+      ? (state.lastError ?? new DownloadError('ERR_CHUNK_FAILED'))
+      : toDownloadError(error)
+
+  if (
+    mapped.code === 'ERR_SIZE_MISMATCH' &&
+    typeof mapped.actualSize === 'number'
+  ) {
+    // 文件被重新生成了：把记录重置成新的大小再暂停。重置落库失败不升级错误码——
+    // 仍按 ERR_SIZE_MISMATCH 上报，下次 resume 会再次走到重置
+    try {
+      /** @type {TaskRecord} */
+      const reset = {
+        ...record,
+        fileSize: mapped.actualSize,
+        mergedSize: 0,
+        chunks: [],
+        updatedAt: ctx.now(),
+      }
+      await ctx.store.apply({ putTask: reset, deleteChunksOf: record.id })
+      Object.assign(record, reset)
+    } catch {
+      // 见上
+    }
+  }
+  const task = toTaskInfo(record)
+  if (ERROR_TERMINAL.has(mapped.code)) {
+    return { kind: 'error', error: mapped, task }
+  }
+  // 其余都是「处理一下就能继续」：预算用尽、文件被重新生成、写文件失败、存储失败、Worker 内部异常
+  return { kind: 'paused', reason: 'error', error: mapped, task }
+}
+
+/**
+ * 按结局发出这次运行唯一的终态事件，并返回写进 `done` 的值。
+ * `cancelled` 不在这里发事件：清理由 `cancel` 命令做，`cancelled` 事件也由它发。
+ *
+ * @param {Ending} ending
+ * @param {(type: string, extra: Record<string, unknown>) => void} emit
+ * @returns {RunOutcome}
+ */
+function announce(ending, emit) {
+  switch (ending.kind) {
+    case 'completed':
+      emit('completed', { task: ending.task })
+      return { outcome: 'completed', task: ending.task }
+    case 'paused':
+      emit('paused', {
+        task: ending.task,
+        reason: ending.reason,
+        ...(ending.error ? { error: serializeError(ending.error) } : {}),
+      })
+      return { outcome: 'paused', task: ending.task }
+    case 'error':
+      emit('error', { task: ending.task, error: serializeError(ending.error) })
+      return { outcome: 'error', task: ending.task }
+    default:
+      return { outcome: 'cancelled' }
+  }
+}
+
+/**
+ * 跑完一次运行：规划 → 一批一批地请求并落库 → 队列排空时合并写盘 → 写满后删记录。
+ *
+ * 正常情况下永不 reject，所有结束方式都映射成一个终态。只有连事件都发不出去时才 reject，
+ * reject 的是 `ctx.emit` 抛出的原始错误：那是状态机失控，由入口按崩溃处理。
+ *
+ * @param {TaskRecord} record 就地修改
+ * @param {RunContext} ctx
+ * @param {AbortSignal} signal 中止原因只有 `'pause'`、`'cancel'`、`'stall'`
+ * @returns {Promise<RunOutcome>}
+ */
+export async function run(record, ctx, signal) {
+  try {
+    return await drive(record, ctx, signal)
+  } catch (error) {
+    // 事件发不出去：剥掉标记，把原始错误交给入口
+    if (error instanceof PostingError) throw error.cause
+    throw error
+  }
+}
+
+/**
+ * 一次运行的主体。循环、终态映射、终态事件都在这里；任何一处发事件失败都以 `PostingError`
+ * 向外抛，不进入终态映射——终态映射会把错误归给这个任务，而这是整个状态机的问题。
+ *
+ * @param {TaskRecord} record
+ * @param {RunContext} ctx
+ * @param {AbortSignal} signal
+ * @returns {Promise<RunOutcome>}
+ * @throws {PostingError}
+ */
+async function drive(record, ctx, signal) {
+  const emit = (
+    /** @type {string} */ type,
+    /** @type {Record<string, unknown>} */ extra,
+  ) => {
+    try {
+      ctx.emit(type, extra)
+    } catch (error) {
+      throw new PostingError(error)
+    }
+  }
+  // 初始快照在 try 之外：连它都发不出去，就是状态机失控
+  emit('progress', { task: toTaskInfo(record) })
+
+  /** @type {RunState} */
+  const state = { queue: null, lastError: null, lastProgressAt: ctx.now() }
+  /**
+   * 合并写盘，之后发一次进度。返回磁盘文件是否被截短——那时进度已归零，队列要重新规划。
+   *
+   * @param {boolean} force
+   * @returns {Promise<boolean>}
+   */
+  const merge = async (force) => {
+    const result = await flush(record, {
+      force,
+      store: ctx.store,
+      now: ctx.now,
+    })
+    emit('progress', { task: toTaskInfo(record) })
+    return result.reset
+  }
+  /** @type {Ending} */
+  let ending
+  try {
+    for (;;) {
+      // ①
+      if (signal.aborted) throw signal.reason
+      // ② 队列需要重新规划：大小未知时只排一个探测区间
+      if (state.queue === null) {
+        state.queue =
+          record.fileSize === null
+            ? [{ start: 0, end: ctx.chunkSize - 1 }]
+            : pendingRanges(record, ctx.chunkSize)
+      }
+      // ③
+      if (state.queue.length > 0) {
+        const batch = state.queue.splice(0, ctx.parallel)
+        const outcome = await runBatch(record, batch, ctx, signal, state, emit)
+        // 批后处理的顺序：用户意图最先，其次致命错误，再次不可重试的 HTTP 状态，
+        // 最后才是看门狗的 `'stall'`
+        if (signal.aborted && signal.reason !== 'stall') throw signal.reason
+        if (outcome.fatal) throw outcome.fatal
+        if (outcome.nonRetryable) throw outcome.nonRetryable
+        if (signal.aborted) throw signal.reason
+        if (outcome.aborting) throw outcome.aborting
+        state.lastError = outcome.lastError ?? state.lastError
+        // 可重试的失败放回队尾，继续参与后续批次
+        state.queue.push(...outcome.failedRanges)
+        // 阈值检查在每批结束后做
+        if (bufferedSize(record.chunks ?? []) >= ctx.mergeThresholdBytes) {
+          if (await merge(false)) {
+            state.queue = null
+            continue
+          }
+          // 阈值合并恰好写满：直接完成
+          if (record.mergedSize === record.fileSize) break
+        }
+        continue
+      }
+      // ④ 队列已空：每次排空都按当前覆盖重新规划
+      const pending = pendingRanges(record, ctx.chunkSize)
+      if (pending.length > 0) {
+        state.queue = pending
+        continue
+      }
+      // 已全部写入，不再碰文件
+      if (record.mergedSize === record.fileSize && record.fileSize > 0) break
+      // 收尾；0 字节文件在这里被创建
+      if (await merge(true)) {
+        // 磁盘文件不可信，进度已归零：重新规划，把 `[0, 旧 mergedSize)` 补回来
+        state.queue = null
+        continue
+      }
+      if (record.mergedSize === record.fileSize) break
+      throw new DownloadError(
+        'ERR_INCOMPLETE',
+        `Only ${record.mergedSize} of ${record.fileSize} bytes could be written`,
+      )
+    }
+    ending = await complete(record, ctx)
+  } catch (error) {
+    // 发事件失败不是这个任务的终态，原样交给 run
+    if (error instanceof PostingError) throw error
+    ending = await classify(error, record, ctx, state)
+  }
+  // 终态事件在 try 之外发：发不出去就让 run reject
+  return announce(ending, emit)
+}
+
+/**
+ * 取任务锁，返回释放函数；锁被别人占着时返回 `null`——包括占着它的就是本标签页自己，
+ * Web Locks 不可重入。没有 `locks` 时只剩标签页内防护，恒返回一个空的释放函数。
+ *
+ * `locks.request()` 的 promise 要到回调结束才 settle，也就是锁被释放之后，所以不等它：
+ * 回调一被调用就知道拿没拿到锁。拿到的锁由回调的 promise 一直持有，释放函数让这个 promise 落定。
+ *
+ * 释放函数被调用之后，锁要到之后的微任务才真正空出来，所以「放锁之后立刻再取」取不到。
+ *
+ * @param {LockManager | null} locks
+ * @param {string} id
+ * @returns {Promise<(() => void) | null>}
+ * @throws {DownloadError} `locks.request` 抛错或 reject 时 `ERR_WORKER`
+ */
+async function acquireTaskLock(locks, id) {
+  if (!locks) return () => {}
+  /** @type {(() => void) | null} */
+  let release = null
+  const granted = new Promise((resolve, reject) => {
+    const request = locks.request(
+      `${CONSTANTS.LOCK_PREFIX}${id}`,
+      { ifAvailable: true },
+      (lock) => {
+        if (lock === null) {
+          resolve(false)
+          return undefined
+        }
+        return new Promise((held) => {
+          // 拿到锁之后一直持有，直到释放函数被调用
+          release = () => held(undefined)
+          resolve(true)
+        })
+      },
+    )
+    // 落定的 `request` 没人等；它会 reject 的情况只有 `locks.request` 自己出错这一种
+    request.catch(reject)
+  })
+  try {
+    await granted
+  } catch (error) {
+    throw new DownloadError(
+      'ERR_WORKER',
+      `Could not acquire the lock of task ${id}`,
+      { cause: error },
+    )
+  }
+  return release
+}
+
+/**
+ * 一条命令的处理现场：消息本身和它的应答出口。
+ *
+ * @typedef {object} Exchange
+ * @property {RequestMessage} message
+ * @property {(result: unknown) => void} reply 回复成功
+ */
+
+/**
+ * 下载核心。一个 Worker 里可以同时跑多个任务，各自有自己的记录、信号和结局。
+ *
+ * @param {CoreDeps} deps
+ * @returns {Core}
+ */
+export function createCore(deps) {
+  const { store, locks = null, post } = deps
+  const now = deps.now ?? (() => performance.now())
+  const sleep = deps.sleep ?? realSleep
+  const setTimer =
+    deps.setTimer ??
+    ((/** @type {() => void} */ fn, /** @type {number} */ ms) =>
+      setTimeout(fn, ms))
+  const clearTimer =
+    deps.clearTimer ??
+    ((/** @type {unknown} */ id) => clearTimeout(/** @type {any} */ (id)))
+  const fetchImpl =
+    deps.fetchImpl ??
+    ((/** @type {Parameters<typeof fetch>} */ ...args) =>
+      globalThis.fetch(...args))
+
+  /** @type {Map<string, RunEntry>} */
+  const running = new Map()
+
+  /** 登记一个运行中的任务。`done` 在登记时就建好，永不 reject。 */
+  function register(/** @type {string} */ id) {
+    /** @type {(outcome: RunOutcome) => void} */
+    let settle = () => {}
+    const done = new Promise((resolve) => {
+      settle = resolve
+    })
+    /** @type {RunEntry} */
+    const entry = {
+      id,
+      controller: new AbortController(),
+      done,
+      settle,
+      release: null,
+      handover: false,
+    }
+    running.set(id, entry)
+    return entry
+  }
+
+  /** 退出运行表的唯一入口：先撤销登记，再交接或释放锁，最后才让 `done` 落定。 */
+  function finish(
+    /** @type {RunEntry} */ entry,
+    /** @type {RunOutcome} */ outcome,
+  ) {
+    running.delete(entry.id)
+    // handover 为真时锁归等待中的 cancel 命令，由它在清理结束后释放
+    if (!entry.handover) entry.release?.()
+    entry.settle(outcome)
+  }
+
+  /** 读出记录和分片，组装成对外的快照；没有记录时为 `null`。 */
+  async function snapshotOf(/** @type {string} */ id) {
+    const stored = await store.getTask(id)
+    if (stored === undefined) return null
+    return toTaskInfo({ ...stored, chunks: await store.getChunks(id) })
+  }
+
+  function idOf(/** @type {RequestMessage} */ message) {
+    if (typeof message.id !== 'string' || message.id === '') {
+      throw new DownloadError(
+        'ERR_INVALID_TASK',
+        'This command needs a task id',
+      )
+    }
+    return message.id
+  }
+
+  const alreadyRunning = (
+    /** @type {string} */ id,
+    /** @type {string} */ where,
+  ) =>
+    new DownloadError(
+      'ERR_ALREADY_RUNNING',
+      `Task ${id} is already running ${where}`,
+    )
+
+  /**
+   * 清理一个任务：按需删文件，删记录，发 `cancelled` 事件，回复。两条取消路径共用。
+   * 删文件失败不阻塞取消；删记录失败则回复 `ERR_STORAGE`，记录仍在，可以重试。
+   */
+  async function cleanup(
+    /** @type {string} */ id,
+    /** @type {{ removeFile: boolean, release: (() => void) | null, reply: (result: unknown) => void }} */ options,
+  ) {
+    const { removeFile, release, reply } = options
+    try {
+      const record = await store.getTask(id)
+      if (record === undefined) {
+        reply({ fileRemoved: false })
+        return
+      }
+      const fileRemoved = removeFile
+        ? await removeTargetFile(record.fileHandle)
+        : false
+      await store.apply({ deleteTaskId: id, deleteChunksOf: id })
+      post({ type: 'cancelled', id, fileRemoved })
+      reply({ fileRemoved })
+    } finally {
+      release?.()
+    }
+  }
+
+  /** @type {Record<import('../types.js').CommandType, (x: Exchange) => Promise<void>>} */
+  const handlers = {
+    async start({ message, reply }) {
+      const task = message.task
+      if (!task || typeof task.id !== 'string' || task.id === '') {
+        throw new DownloadError(
+          'ERR_INVALID_TASK',
+          'A task needs a non-empty id',
+        )
+      }
+      const id = task.id
+      // 查表与登记之间不能有 await：两条同时到达的 start 才不会都通过
+      if (running.has(id)) throw alreadyRunning(id, 'or starting')
+      const entry = register(id)
+
+      /** @type {Prepared} */
+      let prepared
+      try {
+        const release = await acquireTaskLock(locks, id)
+        if (release === null) throw alreadyRunning(id, 'in another tab')
+        entry.release = release
+        prepared = await prepare(store, task, {
+          defaults: message.defaults,
+          now,
+        })
+      } catch (error) {
+        finish(entry, { outcome: 'not-started' })
+        throw error
+      }
+
+      // ★ 任务从这里开始算「已启动」。应答里没有任何网络请求
+      const { record, resumed, reset, runOptions } = prepared
+      reply({ task: toTaskInfo(record), resumed, reset })
+
+      const signal = entry.controller.signal
+      if (signal.aborted) {
+        // prepare 期间收到了 pause / cancel：已经照常应答，现在按中止原因收尾，不启动 run
+        if (signal.reason === 'pause') {
+          const snapshot = toTaskInfo(record)
+          try {
+            post({ type: 'paused', id, reason: 'user', task: snapshot })
+          } finally {
+            finish(entry, { outcome: 'paused', task: snapshot })
+          }
+        } else {
+          // 清理由正在等它的 cancel 命令做，锁也归它（handover 已置真）
+          finish(entry, { outcome: 'cancelled' })
+        }
+        return
+      }
+
+      const ctx = /** @type {RunContext} */ ({
+        id,
+        url: task.url,
+        headers: task.headers,
+        credentials: task.credentials,
+        ...runOptions,
+        store,
+        now,
+        sleep,
+        setTimer,
+        clearTimer,
+        fetchImpl,
+        emit: (
+          /** @type {string} */ type,
+          /** @type {Record<string, unknown>} */ extra = {},
+        ) => post({ type, id, ...extra }),
+      })
+      run(record, ctx, signal).then(
+        (result) => finish(entry, result),
+        (/** @type {unknown} */ error) => {
+          // 状态机失控：done 记为 crashed，错误作为未处理的 rejection 交给入口发 crash 通知
+          finish(entry, { outcome: 'crashed' })
+          throw error
+        },
+      )
+    },
+
+    async pause({ message, reply }) {
+      const id = idOf(message)
+      const entry = running.get(id)
+      if (entry) {
+        entry.controller.abort('pause')
+        const outcome = await entry.done
+        if (outcome.outcome === 'crashed') {
+          throw new DownloadError(
+            'ERR_WORKER',
+            `Task ${id} crashed; its outcome is unknown`,
+          )
+        }
+        // start 刚刚在本标签页失败：它放下的锁可能还没生效，此刻探测会得到假的「被占用」。
+        // 不去探测，直接读记录回复
+        if (outcome.outcome === 'not-started') {
+          reply({ task: await snapshotOf(id) })
+          return
+        }
+        if (outcome.outcome === 'cancelled') {
+          reply({ task: null })
+        } else if (outcome.outcome === 'completed') {
+          reply({ task: outcome.task, outcome: 'completed' })
+        } else {
+          reply({ task: outcome.task })
+        }
+        return
+      }
+
+      // 未运行：先探测任务锁，拿得到才读记录
+      const release = await acquireTaskLock(locks, id)
+      if (release === null) throw alreadyRunning(id, 'in another tab')
+      /** @type {TaskDetail | null} */
+      let snapshot = null
+      try {
+        snapshot = await snapshotOf(id)
+      } finally {
+        release()
+      }
+      reply({ task: snapshot })
+    },
+
+    async cancel({ message, reply }) {
+      const id = idOf(message)
+      const removeFile = message.removeFile === true
+      const entry = running.get(id)
+      if (entry) {
+        // 运行中的任务：锁已经在手里，交给这次清理，不重新取
+        entry.handover = true
+        entry.controller.abort('cancel')
+        const outcome = await entry.done
+        if (outcome.outcome === 'completed') {
+          // 文件已经完整：不清理、不发事件。finish 因为 handover 没放锁，应答之后由这里放
+          reply({ fileRemoved: false, outcome: 'completed' })
+          entry.release?.()
+          return
+        }
+        if (outcome.outcome === 'crashed') {
+          entry.release?.()
+          throw new DownloadError(
+            'ERR_WORKER',
+            `Task ${id} crashed; its outcome is unknown`,
+          )
+        }
+        if (outcome.outcome !== 'not-started' || entry.release !== null) {
+          await cleanup(id, { removeFile, release: entry.release, reply })
+          return
+        }
+        // start 没拿到锁，运行从未开始：走下面的未运行路径
+      }
+
+      const release = await acquireTaskLock(locks, id)
+      if (release === null) throw alreadyRunning(id, 'in another tab')
+      await cleanup(id, { removeFile, release, reply })
+    },
+
+    async list({ reply }) {
+      const records = await store.listTasks()
+      /** @type {TaskInfo[]} */
+      const tasks = []
+      for (const record of records) {
+        const writtenOut =
+          record.fileSize !== null && record.mergedSize >= record.fileSize
+        // 残留：文件已经完整的记录（含 0 字节文件）。运行表里的不碰，它们还活着
+        if (writtenOut && !running.has(record.id)) {
+          try {
+            await store.apply({
+              deleteTaskId: record.id,
+              deleteChunksOf: record.id,
+            })
+          } catch {
+            // 单条删不掉就跳过：只删记录不动文件，下次 list 再试
+          }
+          continue
+        }
+        const chunks = await store.getChunks(record.id)
+        tasks.push(toTaskInfo({ ...record, chunks }))
+      }
+      reply(tasks)
+    },
+
+    async get({ message, reply }) {
+      const id = idOf(message)
+      const record = await store.getTask(id)
+      const chunks = record === undefined ? [] : await store.getChunks(id)
+      reply({
+        task:
+          record === undefined
+            ? null
+            : toTaskInfo({ ...record, chunks }, { withHandle: true }),
+        chunks: chunks.map(({ start, end, updatedAt }) => ({
+          start,
+          end,
+          updatedAt,
+        })),
+      })
+    },
+  }
+
+  return {
+    handleMessage(/** @type {unknown} */ input) {
+      const message = /** @type {Partial<RequestMessage>} */ (
+        typeof input === 'object' && input !== null ? input : {}
+      )
+      const requestId = message.requestId ?? null
+      if (!isCommand(message.type)) {
+        post({
+          type: 'reply',
+          requestId,
+          ok: false,
+          error: serializeError(
+            new DownloadError(
+              'ERR_PROTOCOL',
+              `Unknown command ${JSON.stringify(message.type) ?? 'undefined'}`,
+            ),
+          ),
+        })
+        return
+      }
+      let replied = false
+      /** @param {unknown} error */
+      const fail = (error) => {
+        replied = true
+        post({
+          type: 'reply',
+          requestId,
+          ok: false,
+          error: serializeError(error),
+        })
+      }
+      /** @param {unknown} result */
+      const reply = (result) => {
+        replied = true
+        post({ type: 'reply', requestId, ok: true, result })
+      }
+      handlers[message.type]({
+        message: /** @type {RequestMessage} */ (message),
+        reply,
+      }).then(undefined, (/** @type {unknown} */ error) => {
+        // 已应答之后再出错：不吞掉，作为未处理的 rejection 交给入口按崩溃处理
+        if (replied) throw error
+        fail(error)
+      })
+    },
+
+    getRunningIds() {
+      return [...running.keys()]
+    },
+  }
+}
