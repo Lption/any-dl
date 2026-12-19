@@ -2,8 +2,8 @@
  * 主线程侧的下载管理器：决定每个任务写到哪个文件，按需创建 Worker、收发命令、转发事件、维护运行中的任务，
  * 并在 Worker 失控时收场。
  *
- * 这里不碰下载逻辑：`start()` 只做方案 3.6 的句柄来源判定，下载、落库、合并都在 Worker 里。
- * 浏览器全局一律经 `options.env ?? globalThis` 访问，测试里注入替身。
+ * 这里不碰下载逻辑：`start()` 只做方案 3.6 的句柄来源判定，`cancel()` 只决定要不要删文件，下载、落库、合并、
+ * 清理都在 Worker 里。浏览器全局一律经 `options.env ?? globalThis` 访问，测试里注入替身。
  *
  * 与 Worker 之间的约定（方案 3.5）：
  * - 每条命令带 `requestId`，应答经 `tracker` 交回发出它的那个 Promise。超时的请求以 `ERR_TIMEOUT` reject，
@@ -25,12 +25,14 @@ import {
 } from './protocol.js'
 import { ignore } from './worker/chunk.js'
 
+/** @typedef {import('./types.js').CancelReply} CancelReply */
 /** @typedef {import('./types.js').CommandType} CommandType */
 /** @typedef {import('./types.js').DownloadEventMap} DownloadEventMap */
 /** @typedef {import('./types.js').DownloadManager} DownloadManager */
 /** @typedef {import('./types.js').DownloadTask} DownloadTask */
 /** @typedef {import('./types.js').ManagerEnv} ManagerEnv */
 /** @typedef {import('./types.js').ManagerOptions} ManagerOptions */
+/** @typedef {import('./types.js').PauseReply} PauseReply */
 /** @typedef {import('./types.js').PermDirectoryHandle} PermDirectoryHandle */
 /** @typedef {import('./types.js').PermFileHandle} PermFileHandle */
 /** @typedef {import('./types.js').PermissionMethods} PermissionMethods */
@@ -255,6 +257,32 @@ function isRecordReply(result) {
  */
 function isStartResult(result) {
   return isObject(result) && isObject(result.task)
+}
+
+/**
+ * `pause` 应答的 `result` 必须是 `{ task, outcome? }`：`task` 是快照或 `null`，`outcome` 只可能是 `'completed'`。
+ *
+ * @param {unknown} result
+ * @returns {result is PauseReply}
+ */
+function isPauseReply(result) {
+  if (!isObject(result) || !('task' in result)) return false
+  if (result.task !== null && !isObject(result.task)) return false
+  return result.outcome === undefined || result.outcome === 'completed'
+}
+
+/**
+ * `cancel` 应答的 `result` 必须是 `{ fileRemoved, outcome? }`：`fileRemoved` 是布尔值，`outcome` 只可能是 `'completed'`。
+ *
+ * @param {unknown} result
+ * @returns {result is CancelReply}
+ */
+function isCancelReply(result) {
+  return (
+    isObject(result) &&
+    typeof result.fileRemoved === 'boolean' &&
+    (result.outcome === undefined || result.outcome === 'completed')
+  )
 }
 
 /**
@@ -948,9 +976,101 @@ export function createDownloadManager(options) {
   }
 
   /**
-   * 剥离 `get` 应答里不对外的 `fileHandle` 与 `owned`。
+   * 暂停一个任务。运行中的任务等它结束才 resolve：以 `completed` 结束给最终快照，以 `cancelled` 结束给 `null`，
+   * 其余给当前快照；未运行的任务直接给当前快照，没有记录给 `null`。
    *
-   * @param {TaskDetail} task
+   * 启动中的任务 reject `ERR_ALREADY_RUNNING`：这期间选择器和权限框都是模态的，放行的 `pause` 会先于 `start`
+   * 到达 Worker，那时还没有这个任务。Worker 以 `ERR_ALREADY_RUNNING` 应答（任务正在另一个标签页里运行）时
+   * 原样 reject。
+   *
+   * 等一次耗时的合并可能超过请求超时：`ERR_TIMEOUT` 之后任务未必没停，以事件为准，迟到的应答丢弃。
+   *
+   * @param {string} id
+   * @returns {Promise<TaskInfo | null>}
+   * @throws {DownloadError}
+   */
+  function pause(id) {
+    if (starting.has(id)) {
+      return Promise.reject(new DownloadError('ERR_ALREADY_RUNNING'))
+    }
+    return request('pause', { id }).then((result) => {
+      if (!isPauseReply(result)) {
+        throw new DownloadError(
+          'ERR_PROTOCOL',
+          'The worker sent a malformed pause reply',
+        )
+      }
+      return result.task === null ? null : toPublicTask(result.task)
+    })
+  }
+
+  /**
+   * 取消一个任务，清理完成后 resolve `{ fileRemoved, outcome? }`。
+   *
+   * `removeFile` 没有显式传入时等于记录的 `owned`：只有文件内容归本库所有才删（方案 3.13 第 9 条）。
+   * 删文件在 Worker 里做，但读写权限要由有用户手势的主线程先拿到：这里尽力申请，没有手势或用户拒绝
+   * 就降级为不删文件、只删记录（`fileRemoved: false`），不 reject——删不掉文件不该阻塞取消。
+   *
+   * 启动中的任务 reject `ERR_ALREADY_RUNNING`：放行的 `cancel` 会先于 `start` 到达 Worker，那时没有记录，
+   * 回复 `fileRemoved: false`，随后任务照常启动，取消等于没发生。
+   *
+   * Worker 以 `ERR_ALREADY_RUNNING` 应答（任务正在另一个标签页里运行）时原样 reject，不发 `cancelled`。
+   * 按 2.3 的设计，运行中任务的取消不会得到这个应答，所以 id 若还在运行集合里，说明 Worker 侧的运行
+   * 已经结束、终态事件还在路上：先移出，不留幽灵条目（事件到达时再做一次移出，是空操作）。
+   *
+   * @param {string} id
+   * @param {{ removeFile?: boolean }} [options]
+   * @returns {Promise<{ fileRemoved: boolean, outcome?: 'completed' }>}
+   * @throws {DownloadError}
+   */
+  async function cancel(id, options = {}) {
+    if (!isObject(options)) {
+      throw invalidTask('cancel() options must be an object')
+    }
+    if (
+      options.removeFile !== undefined &&
+      typeof options.removeFile !== 'boolean'
+    ) {
+      throw invalidTask('removeFile must be a boolean')
+    }
+    if (starting.has(id)) throw new DownloadError('ERR_ALREADY_RUNNING')
+    const record = (await readRecord(id)).task
+    // 没有显式传入时：只有文件内容归本库所有才删
+    const owned = record?.owned === true
+    let removeFile = options.removeFile ?? owned
+    if (record && removeFile) {
+      try {
+        await ensurePermission(
+          /** @type {FileSystemFileHandle} */ (record.fileHandle),
+        )
+      } catch {
+        // 没有用户手势或用户拒绝：不删文件，只删记录
+        removeFile = false
+      }
+    }
+    try {
+      const result = await request('cancel', { id, removeFile })
+      if (!isCancelReply(result)) {
+        throw new DownloadError(
+          'ERR_PROTOCOL',
+          'The worker sent a malformed cancel reply',
+        )
+      }
+      /** @type {{ fileRemoved: boolean, outcome?: 'completed' }} */
+      const reply = { fileRemoved: result.fileRemoved }
+      if (result.outcome !== undefined) reply.outcome = result.outcome
+      return reply
+    } catch (error) {
+      const failure = toDownloadError(error)
+      if (failure.code === ERROR_CODES.ERR_ALREADY_RUNNING) forget(id)
+      throw failure
+    }
+  }
+
+  /**
+   * 剥离快照里不对外的 `fileHandle` 与 `owned`（Worker 的 `pause` 应答本来不带，带了也一律剥离）。
+   *
+   * @param {TaskInfo} task
    * @returns {TaskInfo}
    */
   function toPublicTask(task) {
@@ -1023,15 +1143,17 @@ export function createDownloadManager(options) {
     emitter.clear()
   }
 
-  /** @type {Omit<DownloadManager, 'pause' | 'cancel'>} */
+  /** @type {DownloadManager} */
   const manager = {
     defaults,
     start,
     resume,
+    pause,
+    cancel,
     listTasks,
     getTask,
     on,
     destroy,
   }
-  return /** @type {DownloadManager} */ (manager)
+  return manager
 }

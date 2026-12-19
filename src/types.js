@@ -361,6 +361,24 @@ export {}
  * @property {boolean} reset 记录因文件大小变化被重置
  */
 
+/**
+ * `pause` 应答的 `result`：运行中的任务等到结束才应答，`task` 是结束时的快照；以 `cancelled` 结束时为 `null`。
+ * `outcome` 只在运行以 `completed` 结束时出现，此时 `task` 是最终快照。
+ *
+ * @typedef {object} PauseReply
+ * @property {TaskInfo | null} task
+ * @property {'completed'} [outcome]
+ */
+
+/**
+ * `cancel` 应答的 `result`：`fileRemoved` 是目标文件是否真的删掉了。
+ * `outcome` 只在运行以 `completed` 结束时出现：文件已经写完，什么都没删。
+ *
+ * @typedef {object} CancelReply
+ * @property {boolean} fileRemoved
+ * @property {'completed'} [outcome]
+ */
+
 /* ------------------------------ manager 内部类型 ------------------------------ */
 
 /**

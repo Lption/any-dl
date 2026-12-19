@@ -3,14 +3,25 @@ import { describe, test } from 'node:test'
 
 import { DownloadError } from '../src/errors.js'
 import { createDownloadManager, isSupported } from '../src/manager.js'
-import { driveToError, expectDownloadError, track } from './helpers/expect.js'
+import {
+  driveToError,
+  driveToValue,
+  expectDownloadError,
+  track,
+} from './helpers/expect.js'
 import { createFakeClock } from './helpers/fake-clock.js'
+import { contentOf, createFakeServer } from './helpers/fake-fetch.js'
 import {
   createFakeDirectory,
   createFakeFile,
   createFakePickers,
 } from './helpers/fake-fs.js'
-import { createFakeWorkerPool } from './helpers/fake-worker.js'
+import { createFakeLocks } from './helpers/fake-locks.js'
+import { createMemoryStore } from './helpers/memory-store.js'
+import {
+  createFakeWorkerPool,
+  createInProcessWorker,
+} from './helpers/fake-worker.js'
 
 /** manager 选项里的请求超时（毫秒）。定时器来自假时钟，所以超时只在 `clock.advance()` 时发生 */
 const TIMEOUT = 1000
@@ -2387,5 +2398,922 @@ describe('tasks through the manager', () => {
     assert.deepEqual(h.worker().sentOf('cancel'), [])
     assert.equal(dir.file('a.bin').exists, true)
     assert.equal(dir.file('b.bin').exists, true)
+  })
+})
+
+/* ------------------------------ T12：pause 与 cancel ------------------------------ */
+
+/** 让一个任务进入运行集合：`get` 报告没有记录，`start` 立即应答 */
+async function running(
+  /** @type {Harness} */ h,
+  /** @type {Record<string, any>} */ fields = {},
+) {
+  await h.manager.start(newTask(newFile(h), fields))
+}
+
+describe('pause()', () => {
+  test('sends pause with the id and resolves with the snapshot, or null without a record', async () => {
+    // TC-163 ④：未运行的任务直接给当前快照，没有记录给 null
+    const h = createHarness()
+    const snapshot = { ...TASK, mergedSize: 5, loaded: 5 }
+    // Worker 的 pause 应答本来不带句柄；带了也一律剥离
+    h.pool.script.pause = () => ({
+      task: { ...snapshot, fileHandle: {}, owned: true },
+    })
+    assert.deepEqual(await h.manager.pause('task-1'), snapshot)
+    h.pool.script.pause = () => ({ task: null })
+    assert.equal(await h.manager.pause('missing'), null)
+    assert.deepEqual(
+      h
+        .worker()
+        .sent.map((message) => [message.type, message.requestId, message.id]),
+      [
+        ['pause', 1, 'task-1'],
+        ['pause', 2, 'missing'],
+      ],
+    )
+  })
+
+  test('resolves only when the reply arrives, after the terminal event of the run', async () => {
+    // 应答时机；TC-163 ③：等到 paused 结束 → 当前快照
+    const h = createHarness()
+    const { seen } = collect(h.manager)
+    await running(h)
+    h.pool.script.pause = 'hang'
+    const pausing = h.manager.pause('task-1')
+    const outcome = track(pausing)
+    await h.clock.flush()
+    assert.equal(outcome.settled, false, 'pause() waits for the worker')
+    const snapshot = { ...TASK, mergedSize: 5, loaded: 5 }
+    /** paused 到达时 pause() 是否已经 resolve */
+    let settledWhenPaused = true
+    h.manager.on('paused', () => {
+      settledWhenPaused = outcome.settled
+    })
+    const [{ requestId }] = h.worker().sentOf('pause')
+    // Worker 先发终态事件，再应答
+    h.worker().event('paused', { id: 'task-1', task: snapshot, reason: 'user' })
+    h.worker().reply(requestId, { ok: true, result: { task: snapshot } })
+    assert.deepEqual(await pausing, snapshot)
+    assert.equal(settledWhenPaused, false)
+    assert.deepEqual(
+      seen.map(([name, payload]) => [name, payload.id]),
+      [
+        ['started', 'task-1'],
+        ['paused', 'task-1'],
+      ],
+    )
+  })
+
+  test('resolves with the final snapshot when the run completes first; completed is emitted once', async () => {
+    // TC-163 ①
+    const h = createHarness()
+    const { seen } = collect(h.manager)
+    await running(h)
+    const final = { ...TASK, fileSize: 4096, mergedSize: 4096, loaded: 4096 }
+    h.pool.script.pause = (/** @type {any} */ message) => {
+      h.worker().event('completed', { id: message.id, task: final })
+      return { task: final, outcome: 'completed' }
+    }
+    assert.deepEqual(await h.manager.pause('task-1'), final)
+    assert.equal(final.loaded, final.fileSize)
+    // completed 是这次运行唯一的终态事件：应答里的 outcome 不会再引出第二个
+    assert.deepEqual(
+      seen.map(([name]) => name),
+      ['started', 'completed'],
+    )
+  })
+
+  test('resolves null when the run is cancelled first', async () => {
+    // TC-163 ②
+    const h = createHarness()
+    const { seen } = collect(h.manager)
+    await running(h)
+    h.pool.script.pause = (/** @type {any} */ message) => {
+      h.worker().event('cancelled', { id: message.id, fileRemoved: true })
+      return { task: null }
+    }
+    assert.equal(await h.manager.pause('task-1'), null)
+    assert.deepEqual(
+      seen.map(([name, payload]) => [name, payload.id]),
+      [
+        ['started', 'task-1'],
+        ['cancelled', 'task-1'],
+      ],
+    )
+  })
+
+  test('lets a started listener pause the task it is told about', async () => {
+    // 发 started 之前先移出启动中集合：监听里对它调 pause() 不会被当成启动中
+    const h = createHarness()
+    const snapshot = { ...TASK, mergedSize: 1, loaded: 1 }
+    h.pool.script.pause = () => ({ task: snapshot })
+    /** @type {{ settled: boolean, value?: any, reason?: unknown }} */
+    let outcome = { settled: false }
+    h.manager.on('started', (payload) => {
+      outcome = track(h.manager.pause(payload.id))
+    })
+    await running(h)
+    // pause 的应答在 start 的应答之后一个微任务
+    await h.clock.flush()
+    assert.equal(outcome.settled, true)
+    assert.equal(outcome.reason, undefined)
+    assert.deepEqual(outcome.value, snapshot)
+    assert.equal(h.worker().sentOf('pause').length, 1)
+  })
+
+  test("rejects with the worker's ERR_ALREADY_RUNNING as is", async () => {
+    // TC-166 ①：任务正在另一个标签页里运行
+    const h = createHarness()
+    const { seen } = collect(h.manager)
+    await running(h)
+    seen.length = 0
+    h.pool.script.pause = () => {
+      throw new DownloadError(
+        'ERR_ALREADY_RUNNING',
+        'Task task-1 is already running in another tab',
+      )
+    }
+    const error = await expectDownloadError(
+      h.manager.pause('task-1'),
+      'ERR_ALREADY_RUNNING',
+    )
+    assert.equal(error.message, 'Task task-1 is already running in another tab')
+    assert.deepEqual(seen, [])
+    // pause() 不动运行集合：本管理器仍认为它在运行，同一个 id 的 start() 照旧被挡住
+    await expectDownloadError(
+      h.manager.start(newTask(newFile(h))),
+      'ERR_ALREADY_RUNNING',
+    )
+  })
+
+  test('rejects ERR_TIMEOUT when the worker never answers, and drops the late reply', async () => {
+    // TC-167 ①
+    const h = createHarness()
+    const { seen } = collect(h.manager)
+    await running(h)
+    seen.length = 0
+    h.pool.script.pause = 'hang'
+    await driveToError(
+      h.clock,
+      h.manager.pause('task-1'),
+      'ERR_TIMEOUT',
+      100,
+      20,
+    )
+    assert.equal(h.clock.now(), TIMEOUT)
+    // 迟到的应答以事件为准：丢弃，不改任何状态、不发任何事件
+    const [{ requestId }] = h.worker().sentOf('pause')
+    h.worker().reply(requestId, { ok: true, result: { task: TASK } })
+    h.worker().reply(requestId, {
+      ok: false,
+      error: { code: 'ERR_ALREADY_RUNNING', message: '' },
+    })
+    await h.clock.flush()
+    assert.deepEqual(seen, [])
+    // 超时不移出运行集合：任务仍在里面，同一个 id 的 start() 被挡住；终态事件到达才移出
+    await expectDownloadError(
+      h.manager.start(newTask(newFile(h))),
+      'ERR_ALREADY_RUNNING',
+    )
+    h.worker().event('paused', { id: 'task-1', task: TASK, reason: 'user' })
+    await running(h)
+    assert.equal(startMessages(h).length, 2)
+  })
+
+  test('rejects ERR_PROTOCOL when the reply does not have the agreed shape', async () => {
+    const h = createHarness()
+    const { seen } = collect(h.manager)
+    for (const result of [
+      {},
+      { task: 5 },
+      { task: TASK, outcome: 'cancelled' },
+    ]) {
+      h.pool.script.pause = () => result
+      await expectDownloadError(h.manager.pause('task-1'), 'ERR_PROTOCOL')
+    }
+    assert.deepEqual(seen, [])
+  })
+
+  test('rejects ERR_DESTROYED after destroy(), without touching the worker', async () => {
+    const h = createHarness()
+    h.manager.destroy()
+    await expectDownloadError(h.manager.pause('task-1'), 'ERR_DESTROYED')
+    await expectDownloadError(h.manager.cancel('task-1'), 'ERR_DESTROYED')
+    assert.equal(h.pool.workers.length, 0)
+  })
+})
+
+describe('cancel()', () => {
+  test("sends removeFile = the record's owned unless told otherwise", async () => {
+    // TC-164 ①
+    const h = createHarness()
+    h.pool.script.cancel = (/** @type {any} */ message) => ({
+      fileRemoved: message.removeFile,
+    })
+    /** @type {any[]} */
+    const files = []
+    for (const owned of [true, false]) {
+      const file = newFile(h)
+      files.push(file)
+      storeRecord(h, file, { owned })
+      assert.deepEqual(await h.manager.cancel('task-1'), {
+        fileRemoved: owned,
+      })
+    }
+    // 没有记录：缺省不删；使用方明确要删时照样照办，没有记录也就不涉及权限
+    h.pool.script.get = () => ({ task: null, chunks: [] })
+    assert.deepEqual(await h.manager.cancel('missing'), { fileRemoved: false })
+    assert.deepEqual(await h.manager.cancel('missing', { removeFile: true }), {
+      fileRemoved: true,
+    })
+    assert.deepEqual(
+      h
+        .worker()
+        .sentOf('cancel')
+        .map((message) => [message.id, message.removeFile]),
+      [
+        ['task-1', true],
+        ['task-1', false],
+        ['missing', false],
+        ['missing', true],
+      ],
+    )
+    // 删文件是 Worker 的事：主线程只确认权限，不碰文件。权限已授予时连申请都不发
+    assert.deepEqual(
+      files.map((file) => file.log()),
+      [['queryPermission'], []],
+    )
+  })
+
+  test('degrades to fileRemoved: false, without rejecting, when the permission is refused', async () => {
+    // TC-164 ②
+    const h = createHarness()
+    h.pool.script.cancel = (/** @type {any} */ message) => ({
+      fileRemoved: message.removeFile,
+    })
+    // 用户在权限框里拒绝
+    const refused = newFile(h, {
+      permission: { readwrite: 'prompt' },
+      requestOutcome: 'denied',
+    })
+    storeRecord(h, refused, { owned: true })
+    assert.deepEqual(await h.manager.cancel('task-1'), { fileRemoved: false })
+    // 没有用户手势：requestPermission() 直接抛错
+    const gestureless = newFile(h, { permission: { readwrite: 'prompt' } })
+    storeRecord(h, gestureless, { owned: true })
+    gestureless.fail.requestPermission = new DOMException(
+      'Permission request blocked: no user activation',
+      'NotAllowedError',
+    )
+    assert.deepEqual(await h.manager.cancel('task-1'), { fileRemoved: false })
+    for (const file of [refused, gestureless]) {
+      assert.deepEqual(callsOf(file), [
+        ['queryPermission', [{ mode: 'readwrite' }]],
+        ['requestPermission', [{ mode: 'readwrite' }]],
+      ])
+    }
+    assert.deepEqual(
+      h
+        .worker()
+        .sentOf('cancel')
+        .map((message) => message.removeFile),
+      [false, false],
+    )
+  })
+
+  test('passes removeFile through, and leaves the file alone when told not to remove it', async () => {
+    // TC-164 ③
+    const h = createHarness()
+    h.pool.script.cancel = (/** @type {any} */ message) => ({
+      fileRemoved: message.removeFile,
+    })
+    const kept = newFile(h, { permission: { readwrite: 'prompt' } })
+    storeRecord(h, kept, { owned: true })
+    assert.deepEqual(await h.manager.cancel('task-1', { removeFile: false }), {
+      fileRemoved: false,
+    })
+    // 不删文件的取消不需要权限：没有查询，更没有申请；文件不被碰
+    assert.deepEqual(kept.log(), [])
+    // 使用方明确要删：记录的 owned 为假也删
+    const foreign = existingFile(h)
+    storeRecord(h, foreign, { owned: false })
+    await h.manager.cancel('task-1', { removeFile: true })
+    assert.deepEqual(foreign.log(), ['queryPermission'])
+    // 每次 cancel 之前先有一条读记录的 get
+    assert.deepEqual(h.worker().sentOf('cancel'), [
+      { type: 'cancel', requestId: 2, id: 'task-1', removeFile: false },
+      { type: 'cancel', requestId: 4, id: 'task-1', removeFile: true },
+    ])
+  })
+
+  test('passes the reply through, outcome included', async () => {
+    // TC-164 ④：outcome 只在运行以 completed 结束时出现
+    const h = createHarness()
+    h.pool.script.cancel = () => ({ fileRemoved: false, outcome: 'completed' })
+    assert.deepEqual(await h.manager.cancel('task-1'), {
+      fileRemoved: false,
+      outcome: 'completed',
+    })
+    h.pool.script.cancel = () => ({ fileRemoved: true })
+    const result = await h.manager.cancel('task-1')
+    assert.deepEqual(result, { fileRemoved: true })
+    assert.equal('outcome' in result, false)
+  })
+
+  test('resolves only once the worker has cleaned up; cancelled arrives first', async () => {
+    // 应答时机：清理完成（应答到达）才 resolve，事件先于它
+    const h = createHarness()
+    const { seen } = collect(h.manager)
+    await running(h)
+    h.pool.script.cancel = 'hang'
+    const cancelling = h.manager.cancel('task-1')
+    const outcome = track(cancelling)
+    await h.clock.flush()
+    assert.equal(outcome.settled, false, 'cancel() waits for the worker')
+    /** cancelled 到达时 cancel() 是否已经 resolve */
+    let settledWhenCancelled = true
+    h.manager.on('cancelled', () => {
+      settledWhenCancelled = outcome.settled
+    })
+    const [{ requestId }] = h.worker().sentOf('cancel')
+    h.worker().event('cancelled', { id: 'task-1', fileRemoved: true })
+    h.worker().reply(requestId, { ok: true, result: { fileRemoved: true } })
+    assert.deepEqual(await cancelling, { fileRemoved: true })
+    assert.equal(settledWhenCancelled, false)
+    assert.deepEqual(
+      seen.map(([name, payload]) => [name, payload.id, payload.fileRemoved]),
+      [
+        ['started', 'task-1', undefined],
+        ['cancelled', 'task-1', true],
+      ],
+    )
+  })
+
+  test('reject ERR_ALREADY_RUNNING for a task that is still starting, without asking the worker', async () => {
+    // TC-165：pause() 与 cancel()
+    const h = createHarness()
+    const { seen } = collect(h.manager)
+    h.pool.script.start = 'hang'
+    const starting = h.manager.start(newTask(newFile(h)))
+    track(starting)
+    await h.clock.flush()
+    // 不靠 await：这两个请求若被转发给 Worker，脚本不会应答，那样要等到测试超时才发现
+    const pausing = track(h.manager.pause('task-1'))
+    const cancelling = track(h.manager.cancel('task-1'))
+    await h.clock.flush()
+    assertRejected(pausing, 'ERR_ALREADY_RUNNING')
+    assertRejected(cancelling, 'ERR_ALREADY_RUNNING')
+    // cancel() 没有为了读记录而先发 get
+    assert.deepEqual(
+      h.worker().sent.map((message) => message.type),
+      ['get', 'start'],
+    )
+    assert.deepEqual(seen, [])
+    // 启动完成之后两个方法都放行
+    const [{ requestId }] = h.worker().sentOf('start')
+    h.worker().reply(requestId, { ok: true, result: startedReply('task-1') })
+    await starting
+    h.pool.script.pause = () => ({ task: TASK })
+    h.pool.script.cancel = () => ({ fileRemoved: false })
+    assert.deepEqual(await h.manager.pause('task-1'), TASK)
+    assert.deepEqual(await h.manager.cancel('task-1'), { fileRemoved: false })
+  })
+
+  test("rejects with the worker's ERR_ALREADY_RUNNING, emits no cancelled and forgets the id", async () => {
+    // TC-166 ②：Worker 侧的运行已结束、终态事件还在路上，另一个标签页接手了这个任务
+    const h = createHarness()
+    const { seen } = collect(h.manager)
+    await running(h)
+    seen.length = 0
+    h.pool.script.cancel = () => {
+      throw new DownloadError(
+        'ERR_ALREADY_RUNNING',
+        'Task task-1 is already running in another tab',
+      )
+    }
+    const error = await expectDownloadError(
+      h.manager.cancel('task-1'),
+      'ERR_ALREADY_RUNNING',
+    )
+    assert.equal(error.message, 'Task task-1 is already running in another tab')
+    assert.deepEqual(seen, [])
+    // 运行集合里已经没有它：之后同一 id 的 start() 不被挡住
+    await running(h)
+    assert.equal(startMessages(h).length, 2)
+    // getTask 仍可用：没有留下幽灵条目
+    storeRecord(h, newFile(h), { owned: false })
+    assert.deepEqual(await h.manager.getTask('task-1'), TASK)
+
+    // id 不在运行集合里时同样原样 reject
+    const idle = createHarness()
+    const quiet = collect(idle.manager)
+    idle.pool.script.cancel = () => {
+      throw new DownloadError(
+        'ERR_ALREADY_RUNNING',
+        'Task X is already running in another tab',
+      )
+    }
+    await expectDownloadError(idle.manager.cancel('X'), 'ERR_ALREADY_RUNNING')
+    assert.deepEqual(quiet.seen, [])
+  })
+
+  test('rejects ERR_TIMEOUT when the worker never answers, and keeps the task where it is', async () => {
+    // TC-167 ① 的 cancel() 一半：超时之后清理未必没做，以事件为准；迟到的应答丢弃
+    const h = createHarness()
+    const { seen } = collect(h.manager)
+    await running(h)
+    seen.length = 0
+    h.pool.script.cancel = 'hang'
+    await driveToError(
+      h.clock,
+      h.manager.cancel('task-1'),
+      'ERR_TIMEOUT',
+      100,
+      20,
+    )
+    assert.equal(h.clock.now(), TIMEOUT)
+    const [{ requestId }] = h.worker().sentOf('cancel')
+    h.worker().reply(requestId, { ok: true, result: { fileRemoved: true } })
+    h.worker().reply(requestId, {
+      ok: false,
+      error: { code: 'ERR_ALREADY_RUNNING', message: '' },
+    })
+    await h.clock.flush()
+    assert.deepEqual(seen, [])
+    // 只有 ERR_ALREADY_RUNNING 的应答才动运行集合：超时的任务仍在里面，同一个 id 的 start() 被挡住
+    await expectDownloadError(
+      h.manager.start(newTask(newFile(h))),
+      'ERR_ALREADY_RUNNING',
+    )
+    // 终态事件到达才移出
+    h.worker().event('cancelled', { id: 'task-1', fileRemoved: true })
+    await running(h)
+    assert.equal(startMessages(h).length, 2)
+  })
+
+  test('rejects ERR_PROTOCOL when the reply does not have the agreed shape', async () => {
+    const h = createHarness()
+    const { seen } = collect(h.manager)
+    for (const result of [
+      {},
+      { fileRemoved: 'yes' },
+      { fileRemoved: true, outcome: 'cancelled' },
+    ]) {
+      h.pool.script.cancel = () => result
+      await expectDownloadError(h.manager.cancel('task-1'), 'ERR_PROTOCOL')
+    }
+    assert.deepEqual(seen, [])
+  })
+
+  test('rejects ERR_INVALID_TASK for options of the wrong type, before the worker is involved', async () => {
+    const h = createHarness()
+    /** @type {[any, string][]} 每一项是「选项」与它应该在报错里点名的名字 */
+    const cases = [
+      [{ removeFile: 'yes' }, 'removeFile'],
+      [{ removeFile: 0 }, 'removeFile'],
+      [true, 'options'],
+      [null, 'options'],
+    ]
+    for (const [options, name] of cases) {
+      const error = await h.manager
+        .cancel('task-1', /** @type {any} */ (options))
+        .then(
+          () => null,
+          (/** @type {any} */ reason) => reason,
+        )
+      assert.ok(error instanceof DownloadError, `${name}: expected a rejection`)
+      assert.equal(error.code, 'ERR_INVALID_TASK')
+      assert.ok(error.message.includes(name))
+    }
+    assert.equal(h.pool.workers.length, 0)
+  })
+})
+
+/* ------------------------- T12：manager 与真实 core 的进程内联调 ------------------------- */
+
+/** @typedef {import('./helpers/fake-worker.js').FakeWorker} FakeWorker */
+
+const MiB = 1024 * 1024
+/** 联调用例的分片大小 */
+const CHUNK = 10 * MiB
+const TERMINALS = ['completed', 'paused', 'cancelled', 'error']
+/** 联调里不让 manager 的请求超时掺和：一次运行要多久由假时钟决定 */
+const NO_HURRY = 60 * 60 * 1000
+
+/** 30 MiB 的确定性内容，只生成一次 */
+let bigContent = /** @type {Uint8Array | null} */ (null)
+function content30() {
+  bigContent ??= contentOf(30 * MiB)
+  return bigContent
+}
+
+/**
+ * 进程内联调的装置：假时钟、内存 store、假锁，以及建在它们上面的任意多个 manager。
+ * 每个 manager 的 `createWorker` 给它一个 `createInProcessWorker`，也就是一个真实的 core；
+ * 它们共用同一个 store 与同一组锁，是「同一个页面里的几个 manager」的等价物。
+ *
+ * @param {{ locks?: boolean }} [options] `locks` 为假时 core 没有 Web Locks
+ */
+function createIntegration(options = {}) {
+  const withLocks = options.locks ?? true
+  const clock = createFakeClock()
+  const memory = createMemoryStore()
+  const fakeLocks = createFakeLocks()
+  /** @type {FakeWorker[]} 每个 manager 建出的进程内 Worker，按创建顺序 */
+  const workers = []
+  /** @type {import('./helpers/fake-fetch.js').FetchLike} */
+  let fetchImpl = () =>
+    Promise.reject(new TypeError('no server mounted in this test'))
+
+  /** @param {Record<string, any>} [managerOptions] */
+  const createManager = (managerOptions = {}) =>
+    createDownloadManager({
+      createWorker: () => {
+        const worker = createInProcessWorker({
+          store: memory.store,
+          locks: withLocks
+            ? /** @type {LockManager} */ (/** @type {any} */ (fakeLocks.locks))
+            : null,
+          fetchImpl,
+          clock,
+        })
+        workers.push(worker)
+        return /** @type {any} */ (worker)
+      },
+      requestTimeoutMs: NO_HURRY,
+      env: {
+        ...fullEnv(),
+        setTimeout: clock.setTimer,
+        clearTimeout: clock.clearTimer,
+      },
+      ...managerOptions,
+    })
+
+  return {
+    clock,
+    memory,
+    locks: fakeLocks,
+    workers,
+    createManager,
+    /**
+     * 挂上服务器。返回的 `options` 就是服务器每次请求时读取的那份对象，测试可以中途改它。
+     *
+     * @param {Uint8Array} content
+     * @param {import('./helpers/fake-fetch.js').FakeServerOptions} [serverOptions]
+     */
+    serve(content, serverOptions = {}) {
+      const live = { ...serverOptions, clock }
+      const server = createFakeServer(content, live)
+      fetchImpl = server.fetch
+      return { server, options: live }
+    },
+  }
+}
+
+/**
+ * 反复推进假时钟，直到 `check()` 有结果。联调用例里用它等一次运行的终态事件。
+ *
+ * @template T
+ * @param {ReturnType<typeof createFakeClock>} clock
+ * @param {() => T | false | undefined | null} check
+ * @param {number} [limit]
+ * @returns {Promise<T>}
+ */
+async function until(clock, check, limit = 300) {
+  for (let rounds = 0; ; rounds++) {
+    const found = check()
+    if (found !== undefined && found !== false && found !== null) {
+      return found
+    }
+    assert.ok(rounds < limit, 'gave up waiting for a condition')
+    await clock.advance(1000)
+  }
+}
+
+/** 收到的终态事件，每一项是 `[事件名, 任务 id]` */
+function terminalsOf(/** @type {ReturnType<typeof collect>} */ events) {
+  return events.seen
+    .filter(([name]) => TERMINALS.includes(name))
+    .map(([name, payload]) => [name, payload.id])
+}
+
+/**
+ * 服务器收到的全部 `Range`，每一项是 `[起点, 终点]`（闭区间），按起点与终点升序。
+ *
+ * @param {{ requests: any[] }} server
+ */
+function rangesOf(server) {
+  return server.requests
+    .map((request) => [request.start, request.end])
+    .sort(
+      (/** @type {number[]} */ a, /** @type {number[]} */ b) =>
+        a[0] - b[0] || a[1] - b[1],
+    )
+}
+
+/**
+ * @param {Uint8Array} actual
+ * @param {Uint8Array} expected
+ */
+function assertSameBytes(actual, expected) {
+  assert.equal(actual.byteLength, expected.byteLength, 'the file size differs')
+  for (let i = 0; i < expected.byteLength; i++) {
+    if (actual[i] !== expected[i]) {
+      assert.fail(`the file differs at byte ${i}`)
+    }
+  }
+}
+
+/** 全部 Worker 收到的 `start` 命令，按发出顺序 */
+function startMessagesOf(
+  /** @type {ReturnType<typeof createIntegration>} */ h,
+) {
+  return h.workers.flatMap((worker) => worker.sentOf('start'))
+}
+
+describe('manager × real core, in process', () => {
+  test('resumes a task paused by a 401 with the chunk size it was created with', async () => {
+    // TC-174
+    const h = createIntegration()
+    const content = content30()
+    const { server, options } = h.serve(content, {
+      failStarts: [CHUNK],
+      failStatus: 401,
+    })
+    const file = createFakeFile({ exists: false })
+    const manager = h.createManager()
+    const events = collect(manager)
+
+    await manager.start(
+      newTask(file, { fileSize: content.byteLength, chunkSize: CHUNK }),
+    )
+    // 第二片 401：同批其余两片下完之后暂停，带着 ERR_HTTP
+    const paused = await until(h.clock, () => events.of('paused')[0])
+    assert.equal(paused.reason, 'error')
+    assert.ok(paused.error instanceof DownloadError)
+    assert.equal(paused.error.code, 'ERR_HTTP')
+    assert.equal(paused.error.httpStatus, 401)
+    assert.deepEqual(
+      [paused.task.mergedSize, paused.task.bufferedSize, paused.task.loaded],
+      [0, 20 * MiB, 20 * MiB],
+    )
+    assert.equal((await manager.getTask('task-1'))?.chunkSize, CHUNK)
+
+    options.failStarts = []
+    await driveToValue(h.clock, manager.resume('task-1', { url: URL_ }))
+    const completed = await until(h.clock, () => events.of('completed')[0])
+    assert.equal(completed.task.loaded, content.byteLength)
+    assert.deepEqual(
+      events.of('started').map((payload) => [payload.resumed, payload.reset]),
+      [
+        [false, false],
+        [true, false],
+      ],
+    )
+    // 每次运行有且只有一个终态事件
+    assert.deepEqual(terminalsOf(events), [
+      ['paused', 'task-1'],
+      ['completed', 'task-1'],
+    ])
+
+    // 全程的 Range 都按 10 MiB 分片：第一轮三片（10 MiB 起点的那片是 401），续传只补那一片
+    assert.deepEqual(rangesOf(server), [
+      [0, CHUNK - 1],
+      [CHUNK, 2 * CHUNK - 1],
+      [CHUNK, 2 * CHUNK - 1],
+      [2 * CHUNK, 3 * CHUNK - 1],
+    ])
+
+    // 第二条 start 消息的 task 没有 chunkSize：分片大小取自记录
+    const starts = startMessagesOf(h)
+    assert.equal(starts.length, 2)
+    assert.equal(starts[0].task.chunkSize, CHUNK)
+    assert.equal('chunkSize' in starts[1].task, false)
+    assert.equal(starts[1].task.id, 'task-1')
+
+    assertSameBytes(file.content, content)
+    assert.deepEqual(await manager.listTasks(), [])
+  })
+
+  test('resumes on another manager with different defaults, still on the recorded chunk size', async () => {
+    // TC-175
+    const h = createIntegration()
+    const content = content30()
+    const { server, options } = h.serve(content, {
+      failStarts: [CHUNK],
+      failStatus: 401,
+    })
+    const file = createFakeFile({ exists: false })
+    // 10 MiB 来自这个 manager 的 defaults，任务描述里没有
+    const first = h.createManager({ defaults: { chunkSize: CHUNK } })
+    const firstEvents = collect(first)
+
+    await first.start(newTask(file, { fileSize: content.byteLength }))
+    const paused = await until(h.clock, () => firstEvents.of('paused')[0])
+    assert.equal(paused.error?.code, 'ERR_HTTP')
+    assert.deepEqual(terminalsOf(firstEvents), [['paused', 'task-1']])
+    assert.equal((await first.getTask('task-1'))?.chunkSize, CHUNK)
+
+    // 换一个 defaults.chunkSize 不同的 manager 续传：记录值优先，defaults 只影响新任务
+    options.failStarts = []
+    const second = h.createManager({ defaults: { chunkSize: 20 * MiB } })
+    const secondEvents = collect(second)
+    const sentBefore = server.requests.length
+    await driveToValue(h.clock, second.resume('task-1', { url: URL_ }))
+    const completed = await until(
+      h.clock,
+      () => secondEvents.of('completed')[0],
+    )
+    assert.equal(completed.task.loaded, content.byteLength)
+    assert.equal(secondEvents.of('started')[0].resumed, true)
+    assert.deepEqual(terminalsOf(secondEvents), [['completed', 'task-1']])
+    // 续传只补 401 的那一片，长度仍是 10 MiB，而不是新 manager 的 20 MiB
+    assert.deepEqual(
+      server.requests
+        .slice(sentBefore)
+        .map((request) => [request.start, request.end]),
+      [[CHUNK, 2 * CHUNK - 1]],
+    )
+    assert.deepEqual(rangesOf(server), [
+      [0, CHUNK - 1],
+      [CHUNK, 2 * CHUNK - 1],
+      [CHUNK, 2 * CHUNK - 1],
+      [2 * CHUNK, 3 * CHUNK - 1],
+    ])
+    // 两条 start 消息的 task 都不带 chunkSize：第一条的 10 MiB 来自 defaults，第二条什么都没带
+    const starts = startMessagesOf(h)
+    assert.equal(starts.length, 2)
+    for (const start of starts) {
+      assert.equal('chunkSize' in start.task, false)
+    }
+    assert.deepEqual(
+      starts.map((start) => start.defaults.chunkSize),
+      [CHUNK, 20 * MiB],
+    )
+    // 续传用的是记录里的句柄与 owned
+    assert.deepEqual(
+      [starts[1].task.fileHandle, starts[1].task.owned],
+      [file.handle, true],
+    )
+
+    assertSameBytes(file.content, content)
+    assert.deepEqual(await second.listTasks(), [])
+  })
+
+  test('pauses a running task, then resumes it to completion', async () => {
+    // TC-163 ③ 的联调：等到运行以 paused 结束，给当前快照；记录保留，续传补齐剩下的部分
+    const h = createIntegration()
+    const content = contentOf(CHUNK)
+    const { server, options } = h.serve(content, { stallStarts: [0] })
+    const file = createFakeFile({ exists: false })
+    const manager = h.createManager()
+    const events = collect(manager)
+    await manager.start(newTask(file, { fileSize: content.byteLength }))
+    // 唯一的一片停在在途
+    await until(h.clock, () => server.requests.length === 1)
+
+    const snapshot = await driveToValue(h.clock, manager.pause('task-1'))
+    const paused = await until(h.clock, () => events.of('paused')[0])
+    assert.equal(paused.reason, 'user')
+    assert.equal('error' in paused, false)
+    assert.deepEqual(snapshot, paused.task)
+    assert.ok(snapshot, 'a paused task still has a record')
+    assert.deepEqual(
+      [
+        snapshot.loaded,
+        snapshot.mergedSize,
+        snapshot.bufferedSize,
+        snapshot.fileSize,
+      ],
+      [0, 0, 0, CHUNK],
+    )
+    assert.deepEqual(terminalsOf(events), [['paused', 'task-1']])
+    // 记录保留：任务仍在未完成列表里，文件没被动过
+    assert.deepEqual(await manager.listTasks(), [snapshot])
+    assert.deepEqual(file.log(), ['getFile'])
+
+    options.stallStarts = []
+    await driveToValue(h.clock, manager.resume('task-1', { url: URL_ }))
+    const completed = await until(h.clock, () => events.of('completed')[0])
+    assert.equal(completed.task.loaded, CHUNK)
+    assert.deepEqual(
+      events.of('started').map((payload) => [payload.resumed, payload.reset]),
+      [
+        [false, false],
+        [true, false],
+      ],
+    )
+    assert.deepEqual(terminalsOf(events), [
+      ['paused', 'task-1'],
+      ['completed', 'task-1'],
+    ])
+    // 第一轮的请求随暂停中止，续传重发同一片
+    assert.deepEqual(rangesOf(server), [
+      [0, CHUNK - 1],
+      [0, CHUNK - 1],
+    ])
+    assertSameBytes(file.content, content)
+    assert.deepEqual(await manager.listTasks(), [])
+  })
+
+  test('cancels a running task without ever seeing ERR_ALREADY_RUNNING', async () => {
+    // TC-176：运行中的取消不重新取锁
+    const h = createIntegration()
+    const content = content30()
+    const { server } = h.serve(content, { stallStarts: [0] })
+    const file = createFakeFile({ exists: false })
+    const manager = h.createManager()
+    const events = collect(manager)
+
+    const task = newTask(file, {
+      fileSize: content.byteLength,
+      chunkSize: CHUNK,
+    })
+    await manager.start(task)
+    // 任务确实在运行：三片请求发出（第一片停在在途），记录在库里
+    await until(h.clock, () => server.requests.length === 3)
+    assert.notEqual(await manager.getTask('task-1'), null)
+
+    assert.deepEqual(await driveToValue(h.clock, manager.cancel('task-1')), {
+      fileRemoved: true,
+    })
+    assert.deepEqual(events.of('cancelled'), [
+      { id: 'task-1', fileRemoved: true },
+    ])
+    assert.deepEqual(terminalsOf(events), [['cancelled', 'task-1']])
+    // 全程没有 ERR_ALREADY_RUNNING：没有 error 事件，也没有 workererror
+    assert.deepEqual(events.of('error'), [])
+    assert.deepEqual(events.of('workererror'), [])
+
+    // 文件是本库的，删掉了；记录与分片也没了
+    assert.deepEqual(file.log(), ['getFile', 'queryPermission', 'remove'])
+    assert.equal(file.exists, false)
+    assert.deepEqual(await manager.listTasks(), [])
+    assert.equal(await manager.getTask('task-1'), null)
+    assert.equal(await h.memory.store.getTask('task-1'), undefined)
+    // id、文件与任务锁都空出来了：同一个任务可以立刻重新开始，再取消一次
+    await driveToValue(h.clock, manager.start(task))
+    await until(h.clock, () => server.requests.length === 6)
+    assert.deepEqual(await driveToValue(h.clock, manager.cancel('task-1')), {
+      fileRemoved: true,
+    })
+    assert.deepEqual(events.of('cancelled'), [
+      { id: 'task-1', fileRemoved: true },
+      { id: 'task-1', fileRemoved: true },
+    ])
+  })
+
+  test('rejects ERR_ALREADY_RUNNING for a task another manager of the page is running', async () => {
+    // 架构 B6 / 2.5【修订】：另一个标签页正在运行 → Worker 的锁检查回复 ERR_ALREADY_RUNNING，原样 reject
+    const h = createIntegration()
+    const file = createFakeFile({ exists: false })
+    const { server } = h.serve(contentOf(1000), { stallStarts: [0] })
+    const owner = h.createManager()
+    const other = h.createManager()
+    const otherEvents = collect(other)
+    await owner.start(newTask(file, { fileSize: 1000, chunkSize: 1000 }))
+    // 唯一的一片停在在途：任务锁在 owner 的 Worker 手里
+    await until(h.clock, () => server.requests.length === 1)
+
+    const pausing = await expectDownloadError(
+      other.pause('task-1'),
+      'ERR_ALREADY_RUNNING',
+    )
+    const cancelling = await expectDownloadError(
+      other.cancel('task-1'),
+      'ERR_ALREADY_RUNNING',
+    )
+    assert.deepEqual(
+      [pausing.message, cancelling.message],
+      [
+        'Task task-1 is already running in another tab',
+        'Task task-1 is already running in another tab',
+      ],
+    )
+    // 不发 cancelled，记录与文件都没动。cancel() 发消息之前按记录确认了一次权限（已授权，只是一次查询）
+    assert.deepEqual(otherEvents.seen, [])
+    assert.notEqual(await owner.getTask('task-1'), null)
+    assert.deepEqual(file.log(), ['getFile', 'queryPermission'])
+
+    // 运行它的那个 manager 取消之后，一切照常
+    assert.deepEqual(await driveToValue(h.clock, owner.cancel('task-1')), {
+      fileRemoved: true,
+    })
+    assert.deepEqual(await other.listTasks(), [])
+  })
+
+  test('answers pause with the snapshot instead when Web Locks are missing', async () => {
+    // 没有锁就探测不到另一个标签页：pause() 退回「返回快照」（写进 README 的限制）
+    const h = createIntegration({ locks: false })
+    const file = createFakeFile({ exists: false })
+    const { server } = h.serve(contentOf(1000), { stallStarts: [0] })
+    const owner = h.createManager()
+    const other = h.createManager()
+    await owner.start(newTask(file, { fileSize: 1000, chunkSize: 1000 }))
+    await until(h.clock, () => server.requests.length === 1)
+    const snapshot = await driveToValue(h.clock, other.pause('task-1'))
+    assert.deepEqual(snapshot, await owner.getTask('task-1'))
+    await driveToValue(h.clock, owner.cancel('task-1'))
   })
 })

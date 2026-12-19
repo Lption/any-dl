@@ -6,10 +6,13 @@
  * 主动发消息。派发出去的事件 `target` 就是这个实例，与真实的 Worker 一致，manager 据此丢弃已终止的
  * 旧实例迟到的事件。不做结构化克隆。
  *
+ * `createInProcessWorker()` 把真实的 `createCore` 装进同样的接口，供 manager 与真实 core 的联调用例使用。
+ *
  * 本文件是测试辅助，不是测试文件（不匹配 `*.test.js`）。
  */
 
 import { serializeError } from '../../src/protocol.js'
+import { createCore } from '../../src/worker/core.js'
 
 /**
  * 脚本化应答：键是命令类型，值是 `'hang'`（不应答）、函数（收到消息时在微任务里调用，返回值成为成功
@@ -151,4 +154,66 @@ export function createFakeWorkerPool() {
     return worker
   }
   return { createWorker, workers, script }
+}
+
+/**
+ * `createInProcessWorker()` 的参数：与 `createCore()` 的依赖一一对应，时钟与定时器取自假时钟。
+ *
+ * @typedef {object} InProcessDeps
+ * @property {import('../../src/types.js').Store} store
+ * @property {LockManager | null} [locks] 没有 Web Locks 时传 `null`
+ * @property {typeof fetch} fetchImpl
+ * @property {{ now: () => number, sleep: (ms: number, signal?: AbortSignal) => Promise<void>, setTimer: (fn: () => void, ms: number) => unknown, clearTimer: (id: unknown) => void }} clock
+ */
+
+/**
+ * 进程内的真 Worker：把真实的 `createCore` 装进与 `FakeWorker` 相同的接口，供 manager 与真实 core 的
+ * 联调用例使用。
+ *
+ * `postMessage` 把消息经 `queueMicrotask` 交给 `core.handleMessage()`；core 的 `post` 同样经 `queueMicrotask`
+ * 变成一条 `message` 事件（`target` 就是这个实例）。两个方向都不做结构化克隆，所以假的文件句柄
+ * （带函数的对象）可以直接放进 `start` 消息。每条消息各占一个微任务，先后顺序与真实的 Worker 一致。
+ *
+ * 收到的消息照 `FakeWorker` 记在 `sent` 里。应答与事件都来自真实的 core，脚本化应答在这里用不上。
+ * `terminate()` 之后两个方向的消息都被丢弃：已终止的 Worker 既不处理消息，也不会再发出事件（它手里
+ * 的运行不会真的停下，只是没人再听）。
+ *
+ * @param {InProcessDeps} deps
+ * @returns {FakeWorker}
+ */
+export function createInProcessWorker({
+  store,
+  locks = null,
+  fetchImpl,
+  clock,
+}) {
+  const worker = new FakeWorker()
+  let terminated = false
+  const core = createCore({
+    store,
+    locks,
+    fetchImpl,
+    now: clock.now,
+    sleep: clock.sleep,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    post: (message) => {
+      if (terminated) return
+      queueMicrotask(() => {
+        if (!terminated) worker.emit(message)
+      })
+    },
+  })
+  worker.postMessage = (/** @type {any} */ message) => {
+    if (terminated) return
+    worker.sent.push(message)
+    queueMicrotask(() => {
+      if (!terminated) core.handleMessage(message)
+    })
+  }
+  worker.terminate = () => {
+    terminated = true
+    worker.terminateCount += 1
+  }
+  return worker
 }
