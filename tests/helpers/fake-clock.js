@@ -101,8 +101,10 @@ export function createFakeClock() {
 
   /**
    * 把时间拨快 `ms` 毫秒，依次触发这段时间里到期的定时器和 `sleep`。
-   * 每触发一个就让出一次事件循环，让回调引起的 Promise 续体先跑完；它们可能又排下新的
-   * 定时器，只要仍落在窗口内就照常触发。
+   *
+   * 进入时先让出一次事件循环：调用前刚发起的异步流程（例如一个刚发出的请求）往往要等
+   * 几个 Promise 续体跑完才会排下自己的定时器，先让它们跑完，这些定时器才落在窗口里。
+   * 每触发一个定时器也让出一次，回调引起的续体里新排的定时器只要仍在窗口内就照常触发。
    *
    * @param {number} ms
    * @returns {Promise<void>}
@@ -113,6 +115,7 @@ export function createFakeClock() {
         `advance() expects a non-negative number of milliseconds, got ${ms}`,
       )
     }
+    await flush()
     const target = time + ms
     for (;;) {
       const next = nextDue(target)

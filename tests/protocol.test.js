@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { createFakeClock } from './helpers/fake-clock.js'
+import { catchDownloadError, expectDownloadError } from './helpers/expect.js'
 import {
   DownloadError,
   ERROR_CODES,
@@ -22,48 +23,6 @@ import { createEmitter } from '../src/emitter.js'
 /** @typedef {import('../src/types.js').ReplyMessage} ReplyMessage */
 /** @typedef {import('../src/types.js').RunOptions} RunOptions */
 /** @typedef {import('../src/types.js').RunOptionDefaults} RunOptionDefaults */
-
-/**
- * 断言 `promise` 以指定错误码的 `DownloadError` 拒绝，并返回这个错误。
- *
- * @template T
- * @param {Promise<T>} promise
- * @param {string} code
- * @returns {Promise<DownloadError>}
- */
-async function expectDownloadError(promise, code) {
-  const error = await promise.then(
-    () => null,
-    (reason) => reason,
-  )
-  assert.ok(
-    error instanceof DownloadError,
-    `expected a DownloadError, got ${String(error)}`,
-  )
-  assert.equal(error.code, code)
-  return error
-}
-
-/**
- * 断言 `fn` 同步抛出指定错误码的 `DownloadError`，并返回这个错误。
- *
- * @param {() => unknown} fn
- * @param {string} code
- * @returns {DownloadError}
- */
-function expectThrow(fn, code) {
-  try {
-    fn()
-  } catch (error) {
-    assert.ok(
-      error instanceof DownloadError,
-      `expected a DownloadError, got ${String(error)}`,
-    )
-    assert.equal(error.code, code)
-    return error
-  }
-  throw new Error(`expected the function to throw ${code}`)
-}
 
 describe('ERROR_CODES', () => {
   // TC-019
@@ -562,7 +521,7 @@ describe('defaults', () => {
       ['maxStallMs', 0],
     ]
     for (const [key, value] of invalid) {
-      const error = expectThrow(
+      const error = catchDownloadError(
         () => resolveRunOptions({ [key]: value }),
         'ERR_INVALID_TASK',
       )
@@ -571,18 +530,18 @@ describe('defaults', () => {
   })
 
   it('also validates values that come from defaults', () => {
-    expectThrow(
+    catchDownloadError(
       () => resolveRunOptions({}, { parallel: -1 }),
       'ERR_INVALID_TASK',
     )
-    expectThrow(
+    catchDownloadError(
       () => resolveRunOptions({ chunkSize: 1024 }, { idleTimeoutMs: 0 }),
       'ERR_INVALID_TASK',
     )
   })
 
   it('names the offending option and value in the message', () => {
-    const negative = expectThrow(
+    const negative = catchDownloadError(
       () => resolveRunOptions({ parallel: -1 }),
       'ERR_INVALID_TASK',
     )
@@ -590,7 +549,7 @@ describe('defaults', () => {
       negative.message,
       'parallel must be a positive integer, got -1',
     )
-    const zero = expectThrow(
+    const zero = catchDownloadError(
       () => resolveRunOptions({ maxRetries: -1 }),
       'ERR_INVALID_TASK',
     )
@@ -598,7 +557,7 @@ describe('defaults', () => {
       zero.message,
       'maxRetries must be a non-negative integer, got -1',
     )
-    const string = expectThrow(
+    const string = catchDownloadError(
       () => resolveRunOptions(/** @type {any} */ ({ chunkSize: '50' })),
       'ERR_INVALID_TASK',
     )
