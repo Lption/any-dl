@@ -11,6 +11,7 @@ import {
   contentOf,
   createFakeServer,
   createScriptedFetch,
+  hang,
   respond,
 } from './helpers/fake-fetch.js'
 import { createFakeFile } from './helpers/fake-fs.js'
@@ -52,6 +53,9 @@ const OPTIONS = /** @type {RunOptionDefaults} */ ({
   mergeThresholdBytes: 1 << 30,
   maxStallMs: 5 * 60 * 1000,
 })
+const SECOND = 1000
+/** 需要把假时钟推进到预算用尽的用例用的运行参数：停滞预算 10 秒 */
+const BUDGET = { ...OPTIONS, maxStallMs: 10 * SECOND }
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 /** 让微任务跑几轮 */
@@ -72,6 +76,101 @@ function sameBytes(
     Buffer.from(actual).equals(Buffer.from(expected)),
     'the bytes on disk differ from the expected content',
   )
+}
+
+/** 分段比较磁盘上的文件与期望的内容，大文件也不必整份拷贝 */
+function sameContent(
+  /** @type {ReturnType<typeof createFakeFile>} */ file,
+  /** @type {Uint8Array} */ content,
+) {
+  assert.equal(file.size, content.byteLength)
+  const window = 4 * MiB
+  for (let at = 0; at < content.byteLength; at += window) {
+    const end = Math.min(at + window, content.byteLength)
+    assert.ok(
+      Buffer.from(file.slice(at, end)).equals(
+        Buffer.from(content.subarray(at, end)),
+      ),
+      `the bytes on disk differ from the expected content at ${at}`,
+    )
+  }
+}
+
+/** 每个请求的区间长度 */
+function lengths(/** @type {FakeRequest[]} */ requests) {
+  return requests.map(
+    (request) => (request.end ?? 0) - (request.start ?? 0) + 1,
+  )
+}
+
+/**
+ * 按发出的假时刻把连续的请求分批：同一时刻发出的请求算一批。
+ * 批与批之间有等待（退避、慢速发送）时才分得开。
+ *
+ * @param {FakeRequest[]} requests
+ * @returns {number[]}
+ */
+function batchesOf(requests) {
+  /** @type {number[]} */
+  const sizes = []
+  /** @type {number | null} */
+  let previous = null
+  for (const { at } of requests) {
+    if (sizes.length > 0 && at === previous) sizes[sizes.length - 1] += 1
+    else sizes.push(1)
+    previous = at
+  }
+  return sizes
+}
+
+/** `stampRun` 的返回值 */
+/** @typedef {{ startedAt: number, endedAt: number, terminal: WorkerEventMessage | undefined }} RunStamps */
+
+/**
+ * 记下一次运行的两个假时刻：第一份进度发出时（`run` 启动）与终态事件发出时。
+ *
+ * @param {Harness} h
+ * @param {string} id
+ * @returns {RunStamps}
+ */
+function stampRun(h, id) {
+  const stamps = /** @type {RunStamps} */ ({
+    startedAt: -1,
+    endedAt: -1,
+    terminal: undefined,
+  })
+  h.watch((message) => {
+    if (message.type === 'reply' || message.id !== id) return
+    if (stamps.startedAt < 0) stamps.startedAt = h.clock.now()
+    if (TERMINAL.has(message.type)) {
+      stamps.terminal ??= message
+      stamps.endedAt = h.clock.now()
+    }
+  })
+  return stamps
+}
+
+/**
+ * 进度序列里「归零」的那几帧：`mergedSize` 刚从正数回到 0、而缓冲里仍有分片。每帧记为 `[mergedSize, bufferedSize]`。
+ *
+ * @param {Harness} h
+ * @param {string} id
+ * @returns {number[][]}
+ */
+function zeroedFrames(h, id) {
+  /** @type {TaskInfo[]} */
+  const tasks = []
+  for (const event of h.events(id, 'progress')) {
+    if (event.task) tasks.push(event.task)
+  }
+  return tasks
+    .filter(
+      (task, index) =>
+        task.mergedSize === 0 &&
+        task.bufferedSize > 0 &&
+        (tasks[index - 1]?.mergedSize ?? 0) > 0,
+    )
+    .map((task) => [task.mergedSize, task.bufferedSize])
 }
 
 /** 每个请求的 `[start, end]` */
@@ -1691,38 +1790,6 @@ describe('createCore · terminal states', () => {
     )
   })
 
-  it('pauses with ERR_STORAGE when a chunk cannot be stored, aborting the rest of the batch', async () => {
-    const h = createHarness()
-    const server = h.serve('a', contentOf(5000), {
-      stallStarts: [1000, 2000],
-    })
-    const file = createFakeFile({ exists: false })
-    // 第 1 次 apply 是 prepare 写任务记录，第 2 次是第一片落库
-    h.memory.failApplies.add(h.memory.applies.length + 2)
-
-    await h.start(
-      task('A', { url: 'a', fileSize: 5000, fileHandle: file.handle }),
-    )
-    const done = await h.terminal('A')
-
-    assert.equal(done.type, 'paused')
-    assert.equal(done.error?.code, 'ERR_STORAGE')
-    // 落库失败之后 batchAbort 触发：同批在途的两个请求被中止
-    assert.deepEqual(
-      server.requests.map((request) => request.signal.aborted),
-      [true, true, true],
-    )
-    // 内存与库一致：没有分片
-    assert.deepEqual(h.memory.chunkStarts('A'), [])
-    assert.deepEqual(progressOf(done.task), {
-      fileSize: 5000,
-      mergedSize: 0,
-      bufferedSize: 0,
-      loaded: 0,
-    })
-    assert.deepEqual(h.core.getRunningIds(), [])
-  })
-
   it('rejects with the original error when an event cannot be posted after the first one', async () => {
     const h = createHarness()
     h.serve('a', contentOf(3000))
@@ -2771,6 +2838,11 @@ describe('createCore · the target file', () => {
       6,
     )
     assert.equal(server.requests.length, 12)
+    // 归零之后队列重新规划、缺口优先：先补 [0, 300) 的三片，再下剩下的三片
+    assert.deepEqual(
+      server.requests.map((request) => request.start),
+      [0, 100, 200, 300, 400, 500, 0, 100, 200, 600, 700, 800],
+    )
     assert.equal(await h.store.getTask('A'), undefined)
   })
 })
@@ -2914,6 +2986,915 @@ describe('createCore · where chunkSize is resolved', () => {
       'ERR_INVALID_TASK',
     )
     assert.ok(await h.store.getTask('B'))
+  })
+})
+
+describe('createCore · adapting to truncated Ranges', () => {
+  // TC-119
+  it('completes without a resume when the server caps every Range at 10 MiB', async () => {
+    const h = createHarness()
+    const content = contentOf(150 * MiB)
+    const server = h.serve('a', content, { maxRange: 10 * MiB })
+    const file = createFakeFile({ exists: false })
+
+    await h.start(
+      task('A', { url: 'a', fileSize: 150 * MiB, fileHandle: file.handle }),
+      { ...OPTIONS, chunkSize: 50 * MiB, parallel: 5 },
+    )
+    const done = await h.terminal('A')
+
+    assert.equal(done.type, 'completed')
+    // 每一批的看门狗都随批停掉：运行结束时没有留下定时器
+    assert.equal(h.clock.timerCount, 0)
+    // 请求数等于「文件大小 ÷ 实际长度」：前 3 个要了 50 MiB、各被截到 10 MiB，其余 12 个按 10 MiB 规划
+    assert.equal(server.requests.length, 15)
+    assert.deepEqual(lengths(server.requests), [
+      ...Array(3).fill(50 * MiB),
+      ...Array(12).fill(10 * MiB),
+    ])
+    assert.deepEqual(progressOf(done.task), {
+      fileSize: 150 * MiB,
+      mergedSize: 150 * MiB,
+      bufferedSize: 0,
+      loaded: 150 * MiB,
+    })
+    sameContent(file, content)
+  })
+
+  // TC-120
+  it('keeps the buffer within the threshold plus one batch when Ranges are capped', async () => {
+    const h = createHarness()
+    const content = contentOf(150 * MiB)
+    // 每个响应晚 100 毫秒到：批与批之间在假时间上分得开
+    const server = h.serve('a', content, {
+      maxRange: 10 * MiB,
+      drip: { bytes: 10 * MiB, everyMs: 100 },
+    })
+    const file = createFakeFile({ exists: false })
+    /** @type {number[]} 每份进度快照里的缓冲量 */
+    const buffered = []
+    h.watch((message) => {
+      if (message.type === 'progress' && message.id === 'A' && message.task) {
+        buffered.push(message.task.bufferedSize)
+      }
+    })
+
+    await h.start(
+      task('A', { url: 'a', fileSize: 150 * MiB, fileHandle: file.handle }),
+      {
+        ...OPTIONS,
+        chunkSize: 50 * MiB,
+        parallel: 5,
+        mergeThresholdBytes: 40 * MiB,
+      },
+    )
+    const done = await h.terminal('A')
+
+    assert.equal(done.type, 'completed')
+    assert.deepEqual(lengths(server.requests), [
+      ...Array(3).fill(50 * MiB),
+      ...Array(12).fill(10 * MiB),
+    ])
+    // 截短之后每批的并发数仍是 5
+    assert.deepEqual(batchesOf(server.requests), [3, 5, 5, 2])
+    // 任何时刻的缓冲量不超过「阈值加一批」：一批是 5 个 10 MiB
+    const peak = Math.max(...buffered)
+    assert.ok(peak <= 40 * MiB + 5 * 10 * MiB, `bufferedSize peaked at ${peak}`)
+    assert.equal(peak, 80 * MiB)
+    sameContent(file, content)
+  })
+
+  it('plans at the shortest length a batch actually delivered', async () => {
+    const h = createHarness()
+    const content = contentOf(3000)
+    /** @type {number[][]} 每个请求的 [start, end] */
+    const requested = []
+    // 起点在表里的请求被截短到给定的长度，其余按请求的范围应答
+    const limits = new Map([
+      [0, 600],
+      [1000, 800],
+    ])
+    /** @type {FetchLike} */
+    const fetch = async (input, init) => {
+      const header = new Headers(init?.headers).get('range') ?? ''
+      const match = /^bytes=(\d+)-(\d+)$/.exec(header)
+      const start = Number(match?.[1])
+      const requestedEnd = Number(match?.[2])
+      requested.push([start, requestedEnd])
+      const length = limits.get(start) ?? requestedEnd - start + 1
+      const end = start + length - 1
+      return respond({
+        status: 206,
+        headers: { 'Content-Range': `bytes ${start}-${end}/3000` },
+        chunks: [content.subarray(start, end + 1)],
+      })
+    }
+    h.mount('a', fetch)
+    const file = createFakeFile({ exists: false })
+
+    await h.start(
+      task('A', { url: 'a', fileSize: 3000, fileHandle: file.handle }),
+      { ...OPTIONS, parallel: 2 },
+    )
+    assert.equal((await h.terminal('A')).type, 'completed')
+
+    // 同一批两片被截得不一样长：之后的区间按最短的 600 规划，不是 800
+    assert.deepEqual(requested, [
+      [0, 999],
+      [1000, 1999],
+      [600, 999],
+      [1800, 2399],
+      [2400, 2999],
+    ])
+    sameBytes(file.content, content)
+  })
+
+  // TC-121
+  it('does not take the shorter last chunk of the file as a truncation', async () => {
+    const h = createHarness()
+    const content = contentOf(2500)
+    // 服务器在每次请求时读这个对象，所以可以中途改
+    /** @type {FakeServerOptions} */
+    const options = { failStarts: [0, 1000], clock: h.clock }
+    const server = createFakeServer(content, options)
+    h.mount('a', server.fetch)
+    const file = createFakeFile({ exists: false })
+    // 末尾那片（只有 500 字节）落库之后，前两片不再失败
+    h.watch((message) => {
+      if (message.type === 'progress' && message.task?.bufferedSize === 500) {
+        options.failStarts = []
+      }
+    })
+
+    await h.start(
+      task('A', { url: 'a', fileSize: 2500, fileHandle: file.handle }),
+      { ...OPTIONS, parallel: 3, maxRetries: 0 },
+    )
+    assert.equal((await h.terminal('A')).type, 'completed')
+
+    // 补请求的两片仍是 1000 字节：规划粒度没有因为末尾分片变短而收缩
+    assert.deepEqual(starts(server.requests), [
+      [0, 999],
+      [1000, 1999],
+      [2000, 2499],
+      [0, 999],
+      [1000, 1999],
+    ])
+    sameBytes(file.content, content)
+  })
+
+  // TC-121
+  it('does not take a probe answered with a short 200 body as a truncation', async () => {
+    const h = createHarness()
+    const content = contentOf(400)
+    const { fetch, requests } = createScriptedFetch(
+      [respond({ status: 200, chunks: [content] })],
+      h.clock,
+    )
+    h.mount('a', fetch)
+    const file = createFakeFile({ exists: false })
+
+    await h.start(task('A', { url: 'a', fileHandle: file.handle }))
+    const done = await h.terminal('A')
+
+    assert.equal(done.type, 'completed')
+    assert.deepEqual(progressOf(done.task), {
+      fileSize: 400,
+      mergedSize: 400,
+      bufferedSize: 0,
+      loaded: 400,
+    })
+    // 整个文件就是探测的这一片：没有别的区间要规划
+    assert.deepEqual(starts(requests), [[0, 999]])
+    sameBytes(file.content, content)
+  })
+
+  // TC-121
+  it('does not take the lenient branch for a 206 without Content-Range as a truncation', async () => {
+    const h = createHarness()
+    const content = contentOf(3000)
+    // 跨域且没有暴露 Content-Range 的服务器：实际范围按请求范围计
+    const steps = /** @type {FetchStep[]} */ (
+      Array.from(
+        { length: 3 },
+        () => (/** @type {FakeRequest} */ request) =>
+          respond({
+            status: 206,
+            chunks: [
+              content.subarray(request.start ?? 0, (request.end ?? -1) + 1),
+            ],
+          }),
+      )
+    )
+    const { fetch, requests } = createScriptedFetch(steps, h.clock)
+    h.mount('a', fetch)
+    const file = createFakeFile({ exists: false })
+
+    await h.start(
+      task('A', { url: 'a', fileSize: 3000, fileHandle: file.handle }),
+      { ...OPTIONS, parallel: 1 },
+    )
+    assert.equal((await h.terminal('A')).type, 'completed')
+
+    // 规划粒度不变：三片都是 1000 字节
+    assert.deepEqual(starts(requests), [
+      [0, 999],
+      [1000, 1999],
+      [2000, 2999],
+    ])
+    sameBytes(file.content, content)
+  })
+
+  it('plans the rest at the truncated length when the probe itself is truncated', async () => {
+    const h = createHarness()
+    const content = contentOf(2500)
+    const server = h.serve('a', content, { maxRange: 600 })
+    const file = createFakeFile({ exists: false })
+
+    await h.start(task('A', { url: 'a', fileHandle: file.handle }), {
+      ...OPTIONS,
+      parallel: 2,
+    })
+    assert.equal((await h.terminal('A')).type, 'completed')
+
+    // 探测要的是 [0, 1000)，服务器只给了 600 字节：其余区间按 600 规划
+    assert.deepEqual(starts(server.requests), [
+      [0, 999],
+      [600, 1199],
+      [1200, 1799],
+      [1800, 2399],
+      [2400, 2499],
+    ])
+    sameBytes(file.content, content)
+  })
+})
+
+describe('createCore · stall budget and watchdog', () => {
+  // TC-122
+  it('lets a probe that keeps failing enjoy the stall budget, and finishes once the network recovers', async () => {
+    const h = createHarness()
+    const content = contentOf(400)
+    // 探测在区间内的三次尝试：前两次 500，第三次拿到整个文件
+    const steps = /** @type {FetchStep[]} */ ([
+      () => respond({ status: 500 }),
+      () => respond({ status: 500 }),
+      () => respond({ status: 200, chunks: [content] }),
+    ])
+    const { fetch, requests } = createScriptedFetch(steps, h.clock)
+    h.mount('a', fetch)
+    const file = createFakeFile({ exists: false })
+    const stamps = stampRun(h, 'A')
+
+    await h.start(task('A', { url: 'a', fileHandle: file.handle }), BUDGET)
+    const done = await h.terminal('A')
+
+    assert.equal(done.type, 'completed')
+    assert.equal(requests.length, 3)
+    // 区间内的退避重试花去了假时间（1 秒加 2 秒），远在预算之内，没有以 error 收场
+    assert.equal(stamps.endedAt - stamps.startedAt, 3 * SECOND)
+    sameBytes(file.content, content)
+  })
+
+  // TC-122
+  it('ends a probe that never succeeds as paused(ERR_CHUNK_FAILED) once the budget is spent, not as error', async () => {
+    const h = createHarness()
+    h.serve('a', contentOf(400), { failEvery: 1 })
+    const file = createFakeFile({ exists: false })
+    const stamps = stampRun(h, 'A')
+
+    await h.start(task('A', { url: 'a', fileHandle: file.handle }), {
+      ...BUDGET,
+      parallel: 1,
+    })
+    const done = await h.terminal('A')
+
+    assert.equal(done.type, 'paused')
+    assert.equal(done.reason, 'error')
+    assert.deepEqual(pick(done.error, ['code']), { code: 'ERR_CHUNK_FAILED' })
+    assert.equal(stamps.endedAt - stamps.startedAt, 10 * SECOND)
+    // 大小始终没有确定，记录保留
+    assert.equal((await h.store.getTask('A'))?.fileSize, null)
+  })
+
+  // TC-123
+  it('aborts a black-holed request as soon as the budget is spent, without waiting for its retries', async () => {
+    const h = createHarness()
+    // 请求发出后既不回响应头也不会自己结束，直到 signal 中止
+    const server = h.serve('a', contentOf(1000), { stall: 'headers' })
+    const file = createFakeFile({ exists: false })
+    const stamps = stampRun(h, 'A')
+    await h.start(
+      task('A', { url: 'a', fileSize: 1000, fileHandle: file.handle }),
+      { ...BUDGET, parallel: 1 },
+    )
+
+    // 预算用尽前 1 毫秒：任务还在跑
+    await h.clock.advance(stamps.startedAt + 10 * SECOND - 1 - h.clock.now())
+    assert.deepEqual(terminalsOf(h, 'A'), [])
+    assert.deepEqual(h.core.getRunningIds(), ['A'])
+    // 用尽后 1 秒内：已经暂停
+    await h.clock.advance(SECOND)
+
+    const done = /** @type {WorkerEventMessage} */ (stamps.terminal)
+    assert.equal(done.type, 'paused')
+    assert.equal(done.reason, 'error')
+    assert.deepEqual(pick(done.error, ['code']), { code: 'ERR_CHUNK_FAILED' })
+    assert.ok(stamps.endedAt >= stamps.startedAt + 10 * SECOND)
+    assert.ok(stamps.endedAt <= stamps.startedAt + 10 * SECOND + 999)
+    // 挂起的请求被看门狗中止，没有等区间内的重试自然结束
+    assert.equal(server.requests.length, 1)
+    assert.deepEqual(
+      [server.requests[0].signal.aborted, server.requests[0].signal.reason],
+      [true, 'stall'],
+    )
+    assert.deepEqual(h.core.getRunningIds(), [])
+  })
+
+  // TC-123
+  it('reports the last failure, with its httpStatus, when the watchdog ends the run', async () => {
+    const h = createHarness()
+    const steps = /** @type {FetchStep[]} */ ([
+      () => respond({ status: 500 }),
+      (/** @type {FakeRequest} */ request) => hang(request.signal),
+    ])
+    const { fetch, requests } = createScriptedFetch(steps, h.clock)
+    h.mount('a', fetch)
+    const file = createFakeFile({ exists: false })
+    const stamps = stampRun(h, 'A')
+
+    await h.start(
+      task('A', { url: 'a', fileSize: 3000, fileHandle: file.handle }),
+      { ...BUDGET, parallel: 1, maxRetries: 0 },
+    )
+    const done = await h.terminal('A')
+
+    // 第一片 500（可重试，放回队尾）；下一片的连接被黑洞，看门狗在预算用尽时结束运行
+    assert.deepEqual([done.type, done.reason], ['paused', 'error'])
+    assert.deepEqual(pick(done.error, ['code', 'httpStatus']), {
+      code: 'ERR_CHUNK_FAILED',
+      httpStatus: 500,
+    })
+    assert.equal(stamps.endedAt - stamps.startedAt, 10 * SECOND)
+    assert.deepEqual(starts(requests), [
+      [0, 999],
+      [1000, 1999],
+    ])
+    assert.deepEqual(
+      [requests[1].signal.aborted, requests[1].signal.reason],
+      [true, 'stall'],
+    )
+  })
+
+  // TC-124
+  it('does not count a slow download as stalled as long as bytes keep arriving', async () => {
+    const h = createHarness()
+    const content = contentOf(6000)
+    // 每秒 100 字节：一片要 10 秒以上，两批下来是预算的两倍
+    h.serve('a', content, { drip: { bytes: 100, everyMs: SECOND } })
+    const file = createFakeFile({ exists: false })
+    const stamps = stampRun(h, 'A')
+
+    await h.start(
+      task('A', { url: 'a', fileSize: 6000, fileHandle: file.handle }),
+      { ...BUDGET, parallel: 3 },
+    )
+    const done = await h.terminal('A')
+
+    assert.equal(done.type, 'completed')
+    // 总时长超过了预算，但字节一直在到：每次到字节都算前进
+    assert.ok(stamps.endedAt - stamps.startedAt > 2 * BUDGET.maxStallMs)
+    sameBytes(file.content, content)
+  })
+
+  // TC-128
+  it('reports the more specific ERR_HTTP when the watchdog calls a batch stalled while a 401 is in it', async () => {
+    const h = createHarness()
+    const steps = /** @type {FetchStep[]} */ ([
+      () => respond({ status: 401 }),
+      (/** @type {FakeRequest} */ request) => hang(request.signal),
+    ])
+    const { fetch, requests } = createScriptedFetch(steps, h.clock)
+    h.mount('a', fetch)
+    const file = createFakeFile({ exists: false })
+    const stamps = stampRun(h, 'A')
+
+    await h.start(
+      task('A', { url: 'a', fileSize: 2000, fileHandle: file.handle }),
+      { ...BUDGET, parallel: 2 },
+    )
+    const done = await h.terminal('A')
+
+    assert.equal(done.type, 'paused')
+    assert.equal(done.reason, 'error')
+    assert.deepEqual(pick(done.error, ['code', 'httpStatus']), {
+      code: 'ERR_HTTP',
+      httpStatus: 401,
+    })
+    // 确实是看门狗结束了这一批
+    assert.equal(stamps.endedAt - stamps.startedAt, 10 * SECOND)
+    assert.deepEqual(
+      [requests[1].signal.aborted, requests[1].signal.reason],
+      [true, 'stall'],
+    )
+  })
+
+  // TC-129
+  it('cuts the backoff between failed batches to the 30 s cap and to what is left of the budget', async () => {
+    const h = createHarness()
+    // 每个请求都断开连接，区间内不再重试：一批一批地全部失败
+    const server = h.serve('a', contentOf(3000), { failEvery: 1 })
+    const file = createFakeFile({ exists: false })
+    const stamps = stampRun(h, 'A')
+
+    await h.start(
+      task('A', { url: 'a', fileSize: 3000, fileHandle: file.handle }),
+      { ...OPTIONS, parallel: 3, maxRetries: 0, maxStallMs: 200 * SECOND },
+    )
+    const done = await h.terminal('A')
+
+    assert.equal(done.type, 'paused')
+    assert.equal(done.error?.code, 'ERR_CHUNK_FAILED')
+    // 各批开始的时刻：1、2、4、8、16 秒的指数退避，到 30 秒封顶，最后一觉截到预算剩余
+    assert.deepEqual(
+      [...new Set(server.requests.map((request) => request.at))].map(
+        (at) => /** @type {number} */ (at) - stamps.startedAt,
+      ),
+      [0, 1, 3, 7, 15, 31, 61, 91, 121, 151, 181].map(
+        (seconds) => seconds * SECOND,
+      ),
+    )
+    // 暂停发生在预算用尽后 1 秒内（这里恰好是用尽的那一刻）
+    assert.equal(stamps.endedAt - stamps.startedAt, 200 * SECOND)
+    assert.ok(stamps.endedAt - stamps.startedAt <= 200 * SECOND + 999)
+  })
+})
+
+describe('createCore · a non-retryable status in the batch', () => {
+  // TC-125
+  it('pauses right after a batch in which every request got 401, without a second batch', async () => {
+    const h = createHarness()
+    const server = h.serve('a', contentOf(5000), {
+      failStarts: [0, 1000, 2000, 3000, 4000],
+      failStatus: 401,
+    })
+    const file = createFakeFile({ exists: false })
+    const stamps = stampRun(h, 'A')
+
+    await h.start(
+      task('A', { url: 'a', fileSize: 5000, fileHandle: file.handle }),
+      { ...BUDGET, parallel: 5 },
+    )
+    const done = await h.terminal('A')
+
+    // 只发出了这一批，没有任何区间被放回队列
+    assert.equal(server.requests.length, 5)
+    assert.deepEqual([done.type, done.reason], ['paused', 'error'])
+    assert.deepEqual(pick(done.error, ['code', 'httpStatus']), {
+      code: 'ERR_HTTP',
+      httpStatus: 401,
+    })
+    // 本批一结束就暂停，没有等预算
+    assert.equal(stamps.endedAt, stamps.startedAt)
+    assert.deepEqual(h.memory.chunkStarts('A'), [])
+  })
+
+  // TC-126
+  it('lets the other four of a batch finish and persist before pausing on one 401', async () => {
+    const h = createHarness()
+    const server = h.serve('a', contentOf(5000), {
+      failStarts: [1000],
+      failStatus: 401,
+    })
+    const file = createFakeFile({ exists: false })
+    const stamps = stampRun(h, 'A')
+
+    await h.start(
+      task('A', { url: 'a', fileSize: 5000, fileHandle: file.handle }),
+      { ...BUDGET, parallel: 5 },
+    )
+    const done = await h.terminal('A')
+
+    assert.equal(server.requests.length, 5)
+    assert.deepEqual([done.type, done.reason], ['paused', 'error'])
+    assert.deepEqual(pick(done.error, ['code', 'httpStatus']), {
+      code: 'ERR_HTTP',
+      httpStatus: 401,
+    })
+    // 其余四片都已落库，快照带着它们的进度；401 的那一区间没有被放回队列
+    assert.deepEqual(progressOf(done.task), {
+      fileSize: 5000,
+      mergedSize: 0,
+      bufferedSize: 4000,
+      loaded: 4000,
+    })
+    assert.deepEqual(h.memory.chunkStarts('A'), [0, 2000, 3000, 4000])
+    assert.equal(stamps.endedAt, stamps.startedAt)
+  })
+
+  // TC-127
+  it('ends with error when a batch has both a 401 and a malformed response', async () => {
+    const h = createHarness()
+    const content = contentOf(5000)
+    const steps = /** @type {FetchStep[]} */ ([
+      // Content-Range 的起点与请求不符
+      () =>
+        respond({
+          status: 206,
+          headers: { 'Content-Range': `bytes 500-1499/5000` },
+          chunks: [content.subarray(500, 1500)],
+        }),
+      ...Array.from({ length: 4 }, () => () => respond({ status: 401 })),
+    ])
+    const { fetch, requests } = createScriptedFetch(steps, h.clock)
+    h.mount('a', fetch)
+    const file = createFakeFile({ exists: false })
+
+    await h.start(
+      task('A', { url: 'a', fileSize: 5000, fileHandle: file.handle }),
+      { ...BUDGET, parallel: 5 },
+    )
+    const done = await h.terminal('A')
+
+    // 致命优先于不可重试
+    assert.equal(done.type, 'error')
+    assert.equal(done.error?.code, 'ERR_BAD_RESPONSE')
+    assert.equal(requests.length, 5)
+    assert.ok(await h.store.getTask('A'))
+  })
+})
+
+describe('createCore · recovering from storage failures', () => {
+  // TC-130
+  it('aborts the batch on a failed commit, flushes at its end, re-plans and carries on', async () => {
+    const h = createHarness()
+    const content = contentOf(5000)
+    // 同批的另两个请求停在在途，直到被中止；批末合并之后它们照常响应
+    /** @type {FakeServerOptions} */
+    const options = { stallStarts: [1000, 2000], clock: h.clock }
+    const server = createFakeServer(content, options)
+    h.mount('a', server.fetch)
+    const file = createFakeFile({ exists: false })
+    // 第 1 次 apply 是 prepare 写任务记录，第 2 次是第一片落库
+    h.memory.failApplies.add(h.memory.applies.length + 2)
+    let flushed = false
+    h.watch((message) => {
+      if (
+        !flushed &&
+        message.type === 'progress' &&
+        file.log().includes('close')
+      ) {
+        // 批末的强制合并做完了：之后的请求不再停在在途
+        flushed = true
+        options.stallStarts = []
+      }
+    })
+
+    await h.start(
+      task('A', { url: 'a', fileSize: 5000, fileHandle: file.handle }),
+    )
+    const done = await h.terminal('A')
+
+    assert.equal(done.type, 'completed')
+    assert.equal(h.memory.applies[1].failed, true)
+    // 第一批：第一片落库失败，同批在途的两个请求被中止
+    assert.deepEqual(
+      server.requests.slice(0, 3).map((request) => request.signal.aborted),
+      [true, true, true],
+    )
+    // 批末 flush({ force: true })：缓冲里没有可写的分片，走了一遍创建与关闭，腾出空间
+    assert.deepEqual(file.log().slice(0, 3), [
+      'getFile',
+      'createWritable',
+      'close',
+    ])
+    // 队列置空重新规划，找回了落库失败的和被中止的区间
+    assert.deepEqual(starts(server.requests.slice(3)), [
+      [0, 999],
+      [1000, 1999],
+      [2000, 2999],
+      [3000, 3999],
+      [4000, 4999],
+    ])
+    sameBytes(file.content, content)
+  })
+
+  // TC-130
+  it('retries a storage failure only once: a second one ends the run as paused(ERR_STORAGE)', async () => {
+    const h = createHarness()
+    // 同批的另两个请求停在在途：第一批里只有第一片会去落库
+    /** @type {FakeServerOptions} */
+    const options = { stallStarts: [1000, 2000], clock: h.clock }
+    const server = createFakeServer(contentOf(5000), options)
+    h.mount('a', server.fetch)
+    const file = createFakeFile({ exists: false })
+    // 第 2 次 apply（第一片落库）失败；批末强制合并之后的下一次落库再失败
+    h.memory.failApplies.add(2)
+    let flushed = false
+    h.watch((message) => {
+      if (
+        !flushed &&
+        message.type === 'progress' &&
+        file.log().includes('close')
+      ) {
+        flushed = true
+        h.memory.failApplies.add(h.memory.applies.length + 1)
+      }
+    })
+
+    await h.start(
+      task('A', { url: 'a', fileSize: 5000, fileHandle: file.handle }),
+    )
+    const done = await h.terminal('A')
+
+    assert.equal(done.type, 'paused')
+    assert.equal(done.error?.code, 'ERR_STORAGE')
+    // 只做过一次批末强制合并，之后再落库失败就直接暂停
+    assert.deepEqual(file.log(), ['getFile', 'createWritable', 'close'])
+    assert.deepEqual(h.core.getRunningIds(), [])
+  })
+
+  // TC-131
+  it('ends as paused(ERR_STORAGE) when the batch-end flush cannot be stored either, and resumes later', async () => {
+    const h = createHarness()
+    const content = contentOf(5000)
+    /** @type {FakeServerOptions} */
+    const options = { stallStarts: [1000, 2000], clock: h.clock }
+    const server = createFakeServer(content, options)
+    h.mount('a', server.fetch)
+    const file = createFakeFile({ exists: false })
+    // 第 2 次 apply 是第一片落库，第 3 次是批末强制合并里的第一次落库
+    h.memory.failApplies.add(2)
+    h.memory.failApplies.add(3)
+
+    await h.start(
+      task('A', { url: 'a', fileSize: 5000, fileHandle: file.handle }),
+    )
+    const done = await h.terminal('A')
+
+    assert.deepEqual([done.type, done.reason], ['paused', 'error'])
+    assert.equal(done.error?.code, 'ERR_STORAGE')
+    // 只发出了第一批
+    assert.equal(server.requests.length, 3)
+    // 记录保留
+    assert.ok(await h.store.getTask('A'))
+
+    // 腾出空间之后续传
+    options.stallStarts = []
+    await h.start(task('A', { url: 'a', fileHandle: file.handle }))
+    const second = await h.until(() => terminalsOf(h, 'A')[1])
+    assert.equal(second.type, 'completed')
+    sameBytes(file.content, content)
+  })
+
+  // TC-132
+  it('re-plans inside the run when the batch-end flush finds the file truncated', async () => {
+    const h = createHarness()
+    const content = contentOf(3000)
+    const server = h.serve('a', content)
+    // 磁盘上的文件比记录的 mergedSize 短：外部进程截短过
+    const file = createFakeFile({ content: contentOf(500) })
+    await seed(h, {
+      id: 'A',
+      fileSize: 3000,
+      mergedSize: 1000,
+      fileHandle: file.handle,
+    })
+    // 第 2 次 apply（第一片落库）成功，第 3 次（第二片落库）失败
+    h.memory.failApplies.add(3)
+
+    const started = resultOf(
+      await h.start(
+        task('A', { url: 'a', fileSize: 3000, fileHandle: file.handle }),
+      ),
+    )
+    assert.equal(started.resumed, true)
+    const done = await h.terminal('A')
+
+    assert.equal(done.type, 'completed')
+    // 批末 flush 返回 reset：进度归零一次，缓冲里还留着第一片
+    assert.deepEqual(zeroedFrames(h, 'A'), [[0, 1000]])
+    // 重新规划先补 [0, 1000)，再找回落库失败的那一片
+    assert.deepEqual(starts(server.requests), [
+      [1000, 1999],
+      [2000, 2999],
+      [0, 999],
+      [2000, 2999],
+    ])
+    sameBytes(file.content, content)
+  })
+})
+
+describe('createCore · resets and drain mode', () => {
+  // TC-111
+  it('gives up with ERR_FILE_CHANGED after the file has been truncated three times', async () => {
+    const h = createHarness()
+    const content = contentOf(900)
+    h.serve('a', content)
+    const file = createFakeFile({ exists: false })
+    // 每当一次合并把文件写到 300 字节，就被外部截短到 100 字节
+    h.watch((message) => {
+      if (
+        message.type === 'progress' &&
+        file.size >= 300 &&
+        file.size === message.task?.mergedSize
+      ) {
+        file.content = file.content.subarray(0, 100)
+      }
+    })
+
+    await h.start(
+      task('A', { url: 'a', fileSize: 900, fileHandle: file.handle }),
+      { ...OPTIONS, chunkSize: 100, parallel: 1, mergeThresholdBytes: 300 },
+    )
+    const done = await h.terminal('A')
+
+    assert.deepEqual([done.type, done.reason], ['paused', 'error'])
+    assert.equal(done.error?.code, 'ERR_FILE_CHANGED')
+    // 归零三次：前两次运行内补齐，第三次超过 MAX_RESETS
+    assert.equal(zeroedFrames(h, 'A').length, 3)
+    // 记录保留
+    assert.ok(await h.store.getTask('A'))
+  })
+
+  // TC-111
+  it('counts a reset found by the final flush toward MAX_RESETS', async () => {
+    const h = createHarness()
+    const content = contentOf(800)
+    h.serve('a', content)
+    const file = createFakeFile({ exists: false })
+    // 和上一条一样，每次合并写满就截短。8 片的布局下第二次归零不是在阈值合并上发现的，
+    // 而是剩下的两片不到阈值、队列排空之后由收尾的 flush 发现的
+    h.watch((message) => {
+      if (
+        message.type === 'progress' &&
+        file.size >= 300 &&
+        file.size === message.task?.mergedSize
+      ) {
+        file.content = file.content.subarray(0, 100)
+      }
+    })
+
+    await h.start(
+      task('A', { url: 'a', fileSize: 800, fileHandle: file.handle }),
+      { ...OPTIONS, chunkSize: 100, parallel: 1, mergeThresholdBytes: 300 },
+    )
+    const done = await h.terminal('A')
+
+    assert.deepEqual([done.type, done.reason], ['paused', 'error'])
+    assert.equal(done.error?.code, 'ERR_FILE_CHANGED')
+    // 归零三次就停，不多来一次。三帧依次由阈值合并、收尾 flush、阈值合并发现：
+    // 第二帧时缓冲里只有剩下的两片（200 字节），不到阈值，是队列排空后的收尾 flush 去看磁盘才发现的
+    assert.deepEqual(zeroedFrames(h, 'A'), [
+      [0, 300],
+      [0, 200],
+      [0, 300],
+    ])
+  })
+
+  // TC-133
+  it('schedules the rest of the plan first, then only the failing range once its flushes write nothing', async () => {
+    const h = createHarness()
+    const server = h.serve('a', contentOf(100 * MiB), {
+      failStarts: [20 * MiB],
+      failStatus: 500,
+    })
+    const file = createFakeFile({ exists: false })
+    /** @type {number[]} */
+    const buffered = []
+    h.watch((message) => {
+      if (message.type === 'progress' && message.id === 'A' && message.task) {
+        buffered.push(message.task.bufferedSize)
+      }
+    })
+    const stamps = stampRun(h, 'A')
+
+    await h.start(
+      task('A', { url: 'a', fileSize: 100 * MiB, fileHandle: file.handle }),
+      {
+        ...OPTIONS,
+        chunkSize: 10 * MiB,
+        parallel: 5,
+        maxRetries: 0,
+        mergeThresholdBytes: 40 * MiB,
+        maxStallMs: 30 * SECOND,
+      },
+    )
+    const done = await h.terminal('A')
+
+    assert.deepEqual([done.type, done.reason], ['paused', 'error'])
+    assert.deepEqual(pick(done.error, ['code', 'httpStatus']), {
+      code: 'ERR_CHUNK_FAILED',
+      httpStatus: 500,
+    })
+    // 区间内不重试，一批就是一个请求。每项是 [Range 起点（MiB）, 发出时刻]。
+    // 第一批里序号 2 失败，它被放回队尾：第二批照常调度计划里剩下的 5 个区间。之后的阈值合并写了
+    // 0 字节（缺口在 [20, 30) MiB），进入缺口优先，每批只调度队首的那一个区间，批后重新排队缺口仍在最前。
+    // 批间退避 1、2、4、8 秒，最后一觉截到预算剩余的 15 秒
+    assert.deepEqual(
+      server.requests.map((request) => [
+        (request.start ?? 0) / MiB,
+        (request.at ?? 0) - stamps.startedAt,
+      ]),
+      [
+        [0, 0],
+        [10, 0],
+        [20, 0],
+        [30, 0],
+        [40, 0],
+        [50, 0],
+        [60, 0],
+        [70, 0],
+        [80, 0],
+        [90, 0],
+        [20, 0],
+        [20, 1 * SECOND],
+        [20, 3 * SECOND],
+        [20, 7 * SECOND],
+        [20, 15 * SECOND],
+      ],
+    )
+    // 缺口优先的每一批之后，阈值合并都写了 0 字节，不算前进：预算从第一批末写出前两片那一刻算起照常用尽
+    assert.equal(stamps.endedAt - stamps.startedAt, 30 * SECOND)
+    // 只写过一次（第一批之后写出的前两片）：之后缓冲里没有连续前缀，文件没再被碰
+    assert.deepEqual(file.log(), [
+      'getFile',
+      'createWritable',
+      'write',
+      'close',
+    ])
+    assert.equal(file.size, 20 * MiB)
+    assert.deepEqual(pick(done.task, ['mergedSize', 'bufferedSize']), {
+      mergedSize: 20 * MiB,
+      bufferedSize: 70 * MiB,
+    })
+    // 缓冲量的峰值：卡在缺口后面的 20 MiB 加上第二批的 50 MiB，不超过阈值加一批
+    assert.equal(Math.max(...buffered), 70 * MiB)
+  })
+
+  // TC-133
+  it('enters drain mode when the threshold flush writes nothing: one head range per batch, and the budget still runs out', async () => {
+    const h = createHarness()
+    const server = h.serve('a', contentOf(100 * MiB), {
+      failStarts: [0],
+      failStatus: 500,
+    })
+    const file = createFakeFile({ exists: false })
+    /** @type {number[]} */
+    const buffered = []
+    h.watch((message) => {
+      if (message.type === 'progress' && message.id === 'A' && message.task) {
+        buffered.push(message.task.bufferedSize)
+      }
+    })
+    const stamps = stampRun(h, 'A')
+
+    await h.start(
+      task('A', { url: 'a', fileSize: 100 * MiB, fileHandle: file.handle }),
+      {
+        ...OPTIONS,
+        chunkSize: 10 * MiB,
+        parallel: 5,
+        maxRetries: 0,
+        mergeThresholdBytes: 40 * MiB,
+        maxStallMs: 30 * SECOND,
+      },
+    )
+    const done = await h.terminal('A')
+
+    assert.deepEqual([done.type, done.reason], ['paused', 'error'])
+    assert.deepEqual(pick(done.error, ['code', 'httpStatus']), {
+      code: 'ERR_CHUNK_FAILED',
+      httpStatus: 500,
+    })
+    // 缺口在队首：阈值合并写了 0 字节之后进入缺口优先，每批只调度队首的那一个区间，
+    // 批后按当前覆盖重新排队，缺口仍然排在最前。每项是 [Range 起点（MiB）, 发出时刻]
+    assert.deepEqual(
+      server.requests.map((request) => [
+        (request.start ?? 0) / MiB,
+        (request.at ?? 0) - stamps.startedAt,
+      ]),
+      [
+        [0, 0],
+        [10, 0],
+        [20, 0],
+        [30, 0],
+        [40, 0],
+        [0, 0],
+        [0, 1 * SECOND],
+        [0, 3 * SECOND],
+        [0, 7 * SECOND],
+        [0, 15 * SECOND],
+      ],
+    )
+    // 写了 0 字节的合并不算前进：预算从第一批那四片落库算起照常用尽
+    assert.equal(stamps.endedAt - stamps.startedAt, 30 * SECOND)
+    assert.equal(Math.max(...buffered), 40 * MiB)
+    assert.deepEqual(pick(done.task, ['mergedSize', 'bufferedSize']), {
+      mergedSize: 0,
+      bufferedSize: 40 * MiB,
+    })
+    // 没有可以写进文件的连续前缀，文件一直没被碰过
+    assert.deepEqual(file.log(), [])
   })
 })
 

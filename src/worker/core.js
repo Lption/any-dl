@@ -73,6 +73,7 @@ import { flush, removeTargetFile } from './merge.js'
  * @property {DownloadError | null} nonRetryable 不可重试的 HTTP 状态
  * @property {DownloadError | null} aborting 分片落库失败（`ERR_STORAGE`）
  * @property {DownloadError | null} lastError 最后一个可重试的失败，暂停时作为原因上报
+ * @property {number | null} shortest 本批被服务器截短的响应里最短的实际长度；没有截短时为 `null`
  */
 
 /**
@@ -91,7 +92,13 @@ import { flush, removeTargetFile } from './merge.js'
  * @typedef {object} RunState
  * @property {ByteRange[] | null} queue `null` 表示下一轮要重新规划
  * @property {DownloadError | null} lastError 最后一个可重试的失败
- * @property {number} lastProgressAt 最近一次前进的时刻：有字节到达、有分片落库时刷新
+ * @property {number} lastProgressAt 最近一次前进的时刻。前进指有字节到达、有分片落库、合并写入了字节，
+ *   或合并发现文件被截短而归零；写了 0 字节的合并不算
+ * @property {number} resetCount 进度归零的次数
+ * @property {number} failedBatches 连续一个都没成功的批数，批间退避的指数
+ * @property {boolean} storageRetried 「落库失败后批末合并、重新规划一次」是否已经用过
+ * @property {boolean} drainMode 缺口优先：每批只调度队首的一个区间
+ * @property {number | null} rangeLimit 服务器截短 Range 时记住的最短实际长度，是规划粒度的上限；不进记录
  */
 
 /**
@@ -447,10 +454,50 @@ async function persistChunk(store, record, chunk, now) {
 }
 
 /**
+ * 停滞预算是否已经用尽：距最近一次前进满 `maxStallMs`。
+ *
+ * @param {RunContext} ctx
+ * @param {RunState} state
+ * @returns {boolean}
+ */
+function stalledFor(ctx, state) {
+  return ctx.now() - state.lastProgressAt >= ctx.maxStallMs
+}
+
+/**
+ * 看门狗：一批请求在途期间每隔 `WATCHDOG_INTERVAL_MS` 检查一次，预算用尽就以 `'stall'` 中止这次运行，
+ * 在途请求和区间内的退避等待随之结束。只靠批间检查不够：连接被黑洞时 `fetch` 不 reject、
+ * `reader.read()` 不返回，批永远结束不了。批间没有在途请求，由开批前和批后的同一条件兜底。
+ *
+ * @param {RunContext} ctx
+ * @param {RunState} state
+ * @param {AbortController} stall 以 `'stall'` 中止这次运行
+ * @returns {() => void} 停止看门狗
+ */
+function startWatchdog(ctx, state, stall) {
+  /** @type {unknown} */
+  let timer = null
+  const tick = () => {
+    if (stalledFor(ctx, state)) {
+      stall.abort('stall')
+      return
+    }
+    timer = ctx.setTimer(tick, CONSTANTS.WATCHDOG_INTERVAL_MS)
+  }
+  timer = ctx.setTimer(tick, CONSTANTS.WATCHDOG_INTERVAL_MS)
+  return () => {
+    if (timer !== null) ctx.clearTimer(timer)
+  }
+}
+
+/**
  * 一批区间并发请求，逐片落库。
  *
  * 同批的请求共用一个 `batchAbort`：致命的响应错误和落库失败会把同批其余请求一并中止；
  * 不可重试的 HTTP 状态不中止它们，让已经下载中的分片下完并落库，进度不丢。
+ *
+ * 每接受一片都和请求的范围比一下：服务器在文件范围之内少给了，就是它把单次 Range 截短了，
+ * 记下实际给到的长度（一批里取最小值），由 `run` 批后按它重新规划。
  *
  * @param {TaskRecord} record
  * @param {ByteRange[]} batch
@@ -458,10 +505,11 @@ async function persistChunk(store, record, chunk, now) {
  * @param {AbortSignal} signal
  * @param {RunState} state
  * @param {(type: string, extra: Record<string, unknown>) => void} emit
+ * @param {AbortController} stall 看门狗中止这次运行用的控制器
  * @returns {Promise<BatchOutcome>}
  * @throws {PostingError} 事件发不出去：不让它混进任何一类结局，由 `run` 按状态机失控处理
  */
-async function runBatch(record, batch, ctx, signal, state, emit) {
+async function runBatch(record, batch, ctx, signal, state, emit, stall) {
   const batchAbort = new AbortController()
   /** @type {BatchOutcome} */
   const outcome = {
@@ -471,60 +519,73 @@ async function runBatch(record, batch, ctx, signal, state, emit) {
     nonRetryable: null,
     aborting: null,
     lastError: null,
+    shortest: null,
   }
+  const stopWatchdog = startWatchdog(ctx, state, stall)
   // 等同批全部落定再返回：某个请求连事件都发不出时，其余请求也要先被中止、收场
-  const settled = await Promise.allSettled(
-    batch.map(async (range) => {
-      try {
-        const chunk = await downloadChunk({
-          url: ctx.url,
-          headers: ctx.headers,
-          credentials: ctx.credentials,
-          range,
-          fileSize: record.fileSize,
-          signal: AbortSignal.any([signal, batchAbort.signal]),
-          maxRetries: ctx.maxRetries,
-          retryDelayMs: ctx.retryDelayMs,
-          idleTimeoutMs: ctx.idleTimeoutMs,
-          onBytes: () => {
-            state.lastProgressAt = ctx.now()
-          },
-          fetchImpl: ctx.fetchImpl,
-          sleep: ctx.sleep,
-          setTimer: ctx.setTimer,
-          clearTimer: ctx.clearTimer,
-        })
-        await acceptChunk(ctx.store, record, chunk, ctx.now)
-      } catch (error) {
-        if (error instanceof PostingError) {
-          batchAbort.abort()
-          throw error
+  let settled
+  try {
+    settled = await Promise.allSettled(
+      batch.map(async (range) => {
+        try {
+          const chunk = await downloadChunk({
+            url: ctx.url,
+            headers: ctx.headers,
+            credentials: ctx.credentials,
+            range,
+            fileSize: record.fileSize,
+            signal: AbortSignal.any([signal, batchAbort.signal]),
+            maxRetries: ctx.maxRetries,
+            retryDelayMs: ctx.retryDelayMs,
+            idleTimeoutMs: ctx.idleTimeoutMs,
+            onBytes: () => {
+              state.lastProgressAt = ctx.now()
+            },
+            fetchImpl: ctx.fetchImpl,
+            sleep: ctx.sleep,
+            setTimer: ctx.setTimer,
+            clearTimer: ctx.clearTimer,
+          })
+          await acceptChunk(ctx.store, record, chunk, ctx.now)
+          // 文件末尾的分片、整个文件就是一片的探测响应，`end` 恰好等于这个界，不算截短
+          if (chunk.end < Math.min(range.end, chunk.total - 1)) {
+            outcome.shortest = Math.min(
+              outcome.shortest ?? Infinity,
+              chunk.end - chunk.start + 1,
+            )
+          }
+          outcome.succeeded++
+          state.lastProgressAt = ctx.now()
+          emit('progress', { task: toTaskInfo(record) })
+        } catch (error) {
+          if (error instanceof PostingError) {
+            batchAbort.abort()
+            throw error
+          }
+          // pause / cancel / stall，或同批别的请求遇到了致命错误、存储失败：这一片的结局不再重要
+          if (signal.aborted || batchAbort.signal.aborted) return
+          if (!(error instanceof DownloadError)) {
+            // 本模块自己的异常：当作致命，不让它带着坏状态继续跑
+            outcome.fatal ??= toDownloadError(error)
+            batchAbort.abort()
+          } else if (BATCH_ABORTING.has(error.code)) {
+            outcome.fatal ??= error
+            batchAbort.abort()
+          } else if (error.code === 'ERR_HTTP') {
+            outcome.nonRetryable ??= error
+          } else if (error.code === 'ERR_STORAGE') {
+            outcome.aborting ??= error
+            batchAbort.abort()
+          } else {
+            outcome.failedRanges.push(range)
+            outcome.lastError = error
+          }
         }
-        // pause / cancel / stall，或同批别的请求遇到了致命错误、存储失败：这一片的结局不再重要
-        if (signal.aborted || batchAbort.signal.aborted) return
-        if (!(error instanceof DownloadError)) {
-          // 本模块自己的异常：当作致命，不让它带着坏状态继续跑
-          outcome.fatal ??= toDownloadError(error)
-          batchAbort.abort()
-        } else if (BATCH_ABORTING.has(error.code)) {
-          outcome.fatal ??= error
-          batchAbort.abort()
-        } else if (error.code === 'ERR_HTTP') {
-          outcome.nonRetryable ??= error
-        } else if (error.code === 'ERR_STORAGE') {
-          outcome.aborting ??= error
-          batchAbort.abort()
-        } else {
-          outcome.failedRanges.push(range)
-          outcome.lastError = error
-        }
-        return
-      }
-      outcome.succeeded++
-      state.lastProgressAt = ctx.now()
-      emit('progress', { task: toTaskInfo(record) })
-    }),
-  )
+      }),
+    )
+  } finally {
+    stopWatchdog()
+  }
   for (const result of settled) {
     if (result.status === 'rejected') throw result.reason
   }
@@ -637,7 +698,7 @@ function announce(ending, emit) {
  *
  * @param {TaskRecord} record 就地修改
  * @param {RunContext} ctx
- * @param {AbortSignal} signal 中止原因只有 `'pause'`、`'cancel'`、`'stall'`
+ * @param {AbortSignal} signal 调用方以 `'pause'`、`'cancel'` 中止它；看门狗判定的 `'stall'` 是运行内部产生的
  * @returns {Promise<RunOutcome>}
  */
 export async function run(record, ctx, signal) {
@@ -654,6 +715,9 @@ export async function run(record, ctx, signal) {
  * 一次运行的主体。循环、终态映射、终态事件都在这里；任何一处发事件失败都以 `PostingError`
  * 向外抛，不进入终态映射——终态映射会把错误归给这个任务，而这是整个状态机的问题。
  *
+ * 「不改请求方式就能扛过去」的失败各有有界的出路，任务不会无限打转：可重试的失败放回队尾，
+ * 受停滞预算约束；落库失败批末合并后重新规划，只做一次；进度归零受 `MAX_RESETS` 约束。
+ *
  * @param {TaskRecord} record
  * @param {RunContext} ctx
  * @param {AbortSignal} signal
@@ -661,6 +725,10 @@ export async function run(record, ctx, signal) {
  * @throws {PostingError}
  */
 async function drive(record, ctx, signal) {
+  // 对外的 signal 只读。看门狗判定的停滞是运行内部的一个中止源，与它合并之后才是请求和等待用的信号；
+  // 谁先中止，合并信号的原因就是谁的原因
+  const stall = new AbortController()
+  const active = AbortSignal.any([signal, stall.signal])
   const emit = (
     /** @type {string} */ type,
     /** @type {Record<string, unknown>} */ extra,
@@ -675,62 +743,138 @@ async function drive(record, ctx, signal) {
   emit('progress', { task: toTaskInfo(record) })
 
   /** @type {RunState} */
-  const state = { queue: null, lastError: null, lastProgressAt: ctx.now() }
-  /**
-   * 合并写盘，之后发一次进度。返回磁盘文件是否被截短——那时进度已归零，队列要重新规划。
-   *
-   * @param {boolean} force
-   * @returns {Promise<boolean>}
-   */
-  const merge = async (force) => {
+  const state = {
+    queue: null,
+    lastError: null,
+    lastProgressAt: ctx.now(),
+    resetCount: 0,
+    failedBatches: 0,
+    storageRetried: false,
+    drainMode: false,
+    rangeLimit: null,
+  }
+  /** 规划粒度：服务器截短过 Range 时不超过记住的最短实际长度 */
+  const planSize = () =>
+    state.rangeLimit === null
+      ? ctx.chunkSize
+      : Math.min(ctx.chunkSize, state.rangeLimit)
+  /** 合并写盘，之后发一次进度；写入了字节、或发现文件被截短而归零，都算前进 */
+  const merge = async (/** @type {boolean} */ force) => {
     const result = await flush(record, {
       force,
       store: ctx.store,
       now: ctx.now,
     })
     emit('progress', { task: toTaskInfo(record) })
-    return result.reset
+    if (result.written > 0 || result.reset) state.lastProgressAt = ctx.now()
+    return result
+  }
+  /** 记一次归零：一次运行内最多 `MAX_RESETS` 次，再多说明有外部进程在持续改这个文件。归零后队列重新规划 */
+  const noteReset = () => {
+    state.resetCount++
+    if (state.resetCount > CONSTANTS.MAX_RESETS) {
+      throw new DownloadError('ERR_FILE_CHANGED')
+    }
+    state.queue = null
   }
   /** @type {Ending} */
   let ending
   try {
     for (;;) {
       // ①
-      if (signal.aborted) throw signal.reason
+      if (active.aborted) throw active.reason
       // ② 队列需要重新规划：大小未知时只排一个探测区间
       if (state.queue === null) {
         state.queue =
           record.fileSize === null
             ? [{ start: 0, end: ctx.chunkSize - 1 }]
-            : pendingRanges(record, ctx.chunkSize)
+            : pendingRanges(record, planSize())
       }
       // ③
       if (state.queue.length > 0) {
-        const batch = state.queue.splice(0, ctx.parallel)
-        const outcome = await runBatch(record, batch, ctx, signal, state, emit)
+        // 开批前兜底：批间退避恰好把预算耗尽时，不让下一批开始
+        if (stalledFor(ctx, state)) {
+          throw state.lastError ?? new DownloadError('ERR_CHUNK_FAILED')
+        }
+        const batch = state.queue.splice(0, state.drainMode ? 1 : ctx.parallel)
+        const outcome = await runBatch(
+          record,
+          batch,
+          ctx,
+          active,
+          state,
+          emit,
+          stall,
+        )
         // 批后处理的顺序：用户意图最先，其次致命错误，再次不可重试的 HTTP 状态，
         // 最后才是看门狗的 `'stall'`
-        if (signal.aborted && signal.reason !== 'stall') throw signal.reason
+        if (active.aborted && active.reason !== 'stall') throw active.reason
         if (outcome.fatal) throw outcome.fatal
         if (outcome.nonRetryable) throw outcome.nonRetryable
-        if (signal.aborted) throw signal.reason
-        if (outcome.aborting) throw outcome.aborting
+        if (active.aborted) throw active.reason
+        if (outcome.aborting) {
+          // 落库失败不在批内重试，也不放回队尾：批末先把已缓冲的分片写进文件腾出空间，
+          // 再把队列置空，下一轮由 ② 重新规划，找回刚才落库失败的和被中止的区间。只做一次，再失败说明存储确实不可用
+          if (state.storageRetried) throw outcome.aborting
+          state.storageRetried = true
+          const result = await merge(true)
+          if (result.reset) noteReset()
+          state.queue = null
+          state.drainMode = false
+          continue
+        }
         state.lastError = outcome.lastError ?? state.lastError
-        // 可重试的失败放回队尾，继续参与后续批次
-        state.queue.push(...outcome.failedRanges)
+        if (outcome.succeeded > 0) state.failedBatches = 0
+        else state.failedBatches++
+        if (stalledFor(ctx, state)) {
+          throw state.lastError ?? new DownloadError('ERR_CHUNK_FAILED')
+        }
+        if (outcome.shortest !== null) {
+          // 服务器截短了 Range：规划粒度只减不增。重新规划会把本批可重试的失败区间一并纳入，不必放回队尾
+          state.rangeLimit =
+            state.rangeLimit === null
+              ? outcome.shortest
+              : Math.min(state.rangeLimit, outcome.shortest)
+          state.queue = null
+        } else {
+          // 可重试的失败放回队尾，继续参与后续批次
+          state.queue.push(...outcome.failedRanges)
+        }
         // 阈值检查在每批结束后做
         if (bufferedSize(record.chunks ?? []) >= ctx.mergeThresholdBytes) {
-          if (await merge(false)) {
-            state.queue = null
-            continue
-          }
+          const result = await merge(false)
+          if (result.reset) noteReset()
           // 阈值合并恰好写满：直接完成
           if (record.mergedSize === record.fileSize) break
+          // 写了 0 字节而缓冲里仍有分片：靠前的缺口持续失败，其余区间越下越多。进入缺口优先，
+          // 队列按当前覆盖重排，队首就是缺口；写了 0 字节的合并不算前进，预算照常流逝
+          state.drainMode =
+            result.written === 0 && (record.chunks?.length ?? 0) > 0
+          if (state.drainMode) state.queue = pendingRanges(record, planSize())
+        } else {
+          state.drainMode = false
+        }
+        if (state.failedBatches > 0) {
+          // 批间退避：指数增长，单次既不超过 RETRY_BACKOFF_CAP_MS，也不超过预算剩余
+          const backoff = Math.min(
+            ctx.retryDelayMs * 2 ** (state.failedBatches - 1),
+            CONSTANTS.RETRY_BACKOFF_CAP_MS,
+          )
+          await ctx.sleep(
+            Math.max(
+              0,
+              Math.min(
+                backoff,
+                ctx.maxStallMs - (ctx.now() - state.lastProgressAt),
+              ),
+            ),
+            active,
+          )
         }
         continue
       }
       // ④ 队列已空：每次排空都按当前覆盖重新规划
-      const pending = pendingRanges(record, ctx.chunkSize)
+      const pending = pendingRanges(record, planSize())
       if (pending.length > 0) {
         state.queue = pending
         continue
@@ -738,9 +882,10 @@ async function drive(record, ctx, signal) {
       // 已全部写入，不再碰文件
       if (record.mergedSize === record.fileSize && record.fileSize > 0) break
       // 收尾；0 字节文件在这里被创建
-      if (await merge(true)) {
+      const result = await merge(true)
+      if (result.reset) {
         // 磁盘文件不可信，进度已归零：重新规划，把 `[0, 旧 mergedSize)` 补回来
-        state.queue = null
+        noteReset()
         continue
       }
       if (record.mergedSize === record.fileSize) break

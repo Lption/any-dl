@@ -261,7 +261,7 @@ export {}
  *
  * @typedef {object} RunEntry
  * @property {string} id
- * @property {AbortController} controller 中止原因只有 `'pause'`、`'cancel'`、`'stall'` 三种
+ * @property {AbortController} controller 以 `'pause'`、`'cancel'` 中止这次运行；看门狗判定的 `'stall'` 是 `run` 在内部产生的，不经过它
  * @property {Promise<RunOutcome>} done 永不 reject，由 `settle` resolve
  * @property {(outcome: RunOutcome) => void} settle
  * @property {(() => void) | null} release 任务锁的释放函数，取到锁后赋值，没取到为 `null`

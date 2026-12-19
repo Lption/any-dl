@@ -33,6 +33,8 @@
  * @property {Uint8Array} content 磁盘上的内容，读出来的是副本；给它赋值就是外部进程改写了这个文件
  * @property {boolean} exists 文件在不在；给它赋值就是外部进程删除或创建了它
  * @property {number} size 磁盘内容的字节数
+ * @property {(start: number, end: number) => Uint8Array} slice 磁盘内容在 `[start, end)` 上的那一段，不拷贝整份文件；
+ *     写入是整段替换内容，所以取出来的这一段不会被之后的写入改动
  * @property {FakeFsCall[]} calls 按调用顺序的日志
  * @property {() => string[]} log 日志里的方法名序列
  * @property {Record<string, Error>} fail 让某个方法以这个错误 reject；每次调用时读取，删掉即恢复
@@ -213,6 +215,8 @@ export function createFakeFile(options = {}) {
     get size() {
       return bytes.byteLength
     },
+    /** @param {number} start @param {number} end */
+    slice: (start, end) => bytes.subarray(start, end),
     calls,
     log: () => calls.map((call) => call.method),
     fail,
