@@ -66,8 +66,9 @@ export {}
  * @property {() => Promise<FileSystemDirectoryHandle>} [pickDirectory] 替换默认的目录选择器
  * @property {'directory' | 'save-file'} [pickerMode] 新建任务的默认保存方式，默认 `'directory'`
  * @property {RunOptionDefaults} [defaults] 运行参数的默认值，只影响之后新建的任务
- * @property {number} [requestTimeoutMs] 每个跨线程请求的超时（毫秒），默认 30000
+ * @property {number} [requestTimeoutMs] 每个跨线程请求的超时（毫秒），默认 30000；`0` 表示不超时
  * @property {boolean} [debug] 为 `true` 时在控制台打印收发的消息
+ * @property {ManagerEnv} [env] manager 读到的全局对象（定时器、控制台、能力探测），缺省是 `globalThis`。注入点，不进入公开文档
  */
 
 /**
@@ -88,6 +89,7 @@ export {}
  * `createDownloadManager()` 的返回值。
  *
  * @typedef {object} DownloadManager
+ * @property {RunOptionDefaults} defaults 运行参数的默认值，随每条 `start` 消息发给 Worker；改它只影响之后新建的任务
  * @property {(task: DownloadTask) => Promise<TaskInfo>} start 新建或继续一个任务，任务启动后 resolve
  * @property {(id: string, opts: ResumeOptions) => Promise<TaskInfo>} resume 按记录续传
  * @property {(id: string) => Promise<TaskInfo | null>} pause 运行中：任务结束后 resolve。以 `completed` 结束给最终快照；以 `cancelled` 结束或记录已不存在给 `null`；其余给当前快照。未运行：当前快照或 `null`
@@ -329,6 +331,66 @@ export {}
  * @property {'crash'} type
  * @property {string[]} ids
  * @property {SerializedError} error
+ */
+
+/**
+ * `get` 应答的 `result`：任务快照（没有记录时为 `null`）与分片的位置信息（不带 blob）。
+ * Worker 内部以它读取记录，manager 的 `readRecord()` 拿到的也是它。
+ *
+ * @typedef {object} RecordReply
+ * @property {TaskDetail | null} task
+ * @property {{ start: number, end: number, updatedAt: number }[]} chunks 按 `start` 升序
+ */
+
+/**
+ * `start` 应答的 `result`：任务已进入运行，这里是应答时的快照与两条来源标记。
+ *
+ * @typedef {object} StartResult
+ * @property {TaskInfo} task
+ * @property {boolean} resumed 接着已有记录续传
+ * @property {boolean} reset 记录因文件大小变化被重置
+ */
+
+/* ------------------------------ manager 内部类型 ------------------------------ */
+
+/**
+ * `get` 应答里的完整快照：`TaskInfo` 加上目标文件句柄与 `owned`。
+ * 只有读取记录用得到，manager 对外（`getTask()`）时剥离后两个字段。
+ *
+ * @typedef {TaskInfo & Partial<Pick<TaskRecord, 'fileHandle' | 'owned'>>} TaskDetail
+ */
+
+/**
+ * 运行集合的一个条目。Worker 失控或 manager 销毁时，任务以最近一次快照收到 `paused`。
+ *
+ * @typedef {object} RunningEntry
+ * @property {TaskInfo} lastTask
+ */
+
+/**
+ * `start` 请求的清理上下文。发出 `start` 消息之前按 `requestId` 登记；`start()` 的 promise 落定时删除，
+ * `ERR_TIMEOUT` 除外——它保留到迟到的应答被处理为止；`handleCrash` 与 `destroy()` 清空整个 Map。
+ *
+ * @typedef {object} StartContext
+ * @property {string} id
+ * @property {FileSystemFileHandle} fileHandle
+ * @property {boolean} createdNow 目标文件是这次 `start()` 创建的占位文件，失败时要删
+ */
+
+/**
+ * manager 读到的全局对象：定时器、控制台，以及 `isSupported()` 探测的那几项能力。
+ * 生产环境就是 `globalThis`，测试里给一个替身。
+ *
+ * @typedef {object} ManagerEnv
+ * @property {(fn: () => void, ms: number) => unknown} setTimeout 请求超时用
+ * @property {(id: unknown) => void} clearTimeout
+ * @property {{ log?: (...args: unknown[]) => void, error?: (...args: unknown[]) => void }} [console] `debug` 日志与监听器异常的上报
+ * @property {unknown} [FileSystemFileHandle]
+ * @property {unknown} [showDirectoryPicker]
+ * @property {unknown} [showSaveFilePicker]
+ * @property {unknown} [Worker]
+ * @property {unknown} [indexedDB]
+ * @property {{ any?: unknown } | undefined} [AbortSignal]
  */
 
 /* --------------------------- 两个共用小工具的返回类型 --------------------------- */

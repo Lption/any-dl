@@ -183,8 +183,8 @@ function withinBounds(record, start, end, size) {
   )
 }
 
-/** `get` 命令用的完整快照：`TaskInfo` 加上目标文件句柄与 `owned` */
-/** @typedef {TaskInfo & Partial<Pick<TaskRecord, 'fileHandle' | 'owned'>>} TaskDetail */
+/** `get` 命令用的完整快照，类型与 manager 共用 */
+/** @typedef {import('../types.js').TaskDetail} TaskDetail */
 
 /**
  * 任务快照。`bufferedSize` 由分片现算，`updatedAt` 取任务记录与最后一片的较大者。
