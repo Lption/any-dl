@@ -136,8 +136,8 @@ describe('scripts/check-worker-bundle.mjs', () => {
     })
     assert.deepEqual(result, {
       entry: ['assets/index-aaaa.js'],
-      workerChunk: 'assets/index-bbbb.js',
-      reply: { type: 'reply', requestId: 1, ok: true, result: [] },
+      workerChunks: ['assets/index-bbbb.js'],
+      replies: [{ type: 'reply', requestId: 1, ok: true, result: [] }],
     })
   })
 
@@ -155,8 +155,107 @@ describe('scripts/check-worker-bundle.mjs', () => {
     }
   })
 
+  test('reads the worker chunk from either way of constructing a Worker, behind a base path too', async () => {
+    // Vite 的 IIFE worker 是 `new Worker("<地址>")`，ES worker 与 Rollup 自己的写法是 `new Worker(new URL("<地址>", import.meta.url))`
+    for (const [index, statements] of [
+      'const w=new Worker("/my-app/assets/index-bbbb.js",{name:"x"});',
+      'const w=new Worker(new URL("/assets/index-bbbb.js", import.meta.url), { type: "module" });',
+      "const w=new Worker('assets/index-bbbb.js');",
+      // 地址前面还有别的字符串：认的是 `new Worker(` 后面那一个，不是 chunk 里的第一个字符串
+      'const label="not-a-chunk.js";const w=new Worker("/assets/index-bbbb.js");',
+    ].entries()) {
+      const result = await checkWorkerBundle(
+        await complete(`worker-url-${index}`, {
+          'assets/index-aaaa.js': `${statements}export{w};${MARKERS}`,
+        }),
+        { probeTimeoutMs: 3000 },
+      )
+      assert.deepEqual(
+        result.workerChunks,
+        ['assets/index-bbbb.js'],
+        statements,
+      )
+    }
+  })
+
+  test('checks every Worker the entry chunk constructs, each once', async () => {
+    // 一页两种接入方式（`examples/vite` 就是这样）：两个 worker chunk 都要自举；同一个 chunk 构造两次只查一次
+    const result = await checkWorkerBundle(
+      await complete('two-workers', {
+        'assets/index-aaaa.js': `const a=new Worker("/assets/index-bbbb.js");const b=new Worker("/assets/index-ddddd.js");const c=new Worker("/assets/index-bbbb.js");export{a,b,c};${MARKERS}`,
+        'assets/index-ddddd.js': LIVE_CHUNK,
+      }),
+      { probeTimeoutMs: 3000 },
+    )
+    assert.deepEqual(result.workerChunks, [
+      'assets/index-bbbb.js',
+      'assets/index-ddddd.js',
+    ])
+    assert.deepEqual(result.replies, [
+      { type: 'reply', requestId: 1, ok: true, result: [] },
+      { type: 'reply', requestId: 1, ok: true, result: [] },
+    ])
+  })
+
+  test('rejects the build when one of several worker chunks is dead', async () => {
+    await rejects(
+      checkWorkerBundle(
+        await complete('one-dead-of-two', {
+          'assets/index-aaaa.js': `const a=new Worker("/assets/index-bbbb.js");const b=new Worker("/assets/index-ddddd.js");export{a,b};${MARKERS}`,
+          'assets/index-ddddd.js': DEAD_CHUNK,
+        }),
+        { probeTimeoutMs: 300 },
+      ),
+      /never answered.*bootstrap call.*is missing/,
+    )
+  })
+
+  test('leaves alone the chunks it does not construct as Workers', async () => {
+    // 别的 chunk 也可能带着这两个字符串：多页应用里另一页的入口 chunk（两个都有）、只有错误码表的公共 chunk（只有一个）。
+    // worker chunk 只按入口 chunk 构造 Worker 的地址认
+    const result = await checkWorkerBundle(
+      await complete('other-chunks', {
+        'assets/index-ccccc.js': entryChunk('index-zzzzz.js'),
+        'assets/index-eeeee.js':
+          'export const codes=["ERR_RANGE_NOT_SUPPORTED"];',
+      }),
+      { probeTimeoutMs: 3000 },
+    )
+    assert.deepEqual(result.workerChunks, ['assets/index-bbbb.js'])
+  })
+
+  test('rejects a worker chunk that was dropped from the bundle', async () => {
+    // 使用方自己的 Worker 文件里 `import 'large-file-download-in-web/worker'` 被打包工具按 sideEffects
+    // 整行摇掉之后，Vite 打出来的 worker chunk 就是这个 36 字节的空壳
+    await rejects(
+      checkWorkerBundle(
+        await complete('dropped', {
+          'assets/index-bbbb.js': '(function() {\n  "use strict";\n})();',
+        }),
+      ),
+      /the worker chunk assets\/index-bbbb\.js does not contain ERR_RANGE_NOT_SUPPORTED nor large-file-download-in-web.*"sideEffects"/,
+    )
+  })
+
+  test('rejects a worker chunk with only one of the two markers', async () => {
+    // 两个标记缺哪个都不行，各试一次
+    for (const [index, chunk] of [
+      'export const db="large-file-download-in-web";',
+      'export const code="ERR_RANGE_NOT_SUPPORTED";',
+    ].entries()) {
+      await rejects(
+        checkWorkerBundle(
+          await complete(`one-marker-${index}`, {
+            'assets/index-bbbb.js': chunk,
+          }),
+        ),
+        /does not contain (ERR_RANGE_NOT_SUPPORTED|large-file-download-in-web): the library's worker code is not in it/,
+      )
+    }
+  })
+
   test('rejects a worker chunk that lost the bootstrap call', async () => {
-    // 这正是 "sideEffects": false 可能让打包工具摇掉的那条语句：标记还在，加载之后却不应答
+    // 标记都在，加载之后却不应答：入口模块尾部的自举语句没有留在包里
     await rejects(
       checkWorkerBundle(
         await complete('dead', { 'assets/index-bbbb.js': DEAD_CHUNK }),
@@ -260,7 +359,7 @@ addEventListener("message", () => postMessage({ type: "reply", requestId: 2, ok:
           'index.html': page('https://cdn.example.com/index.js'),
         }),
       ),
-      /from outside dist/,
+      /is outside dist/,
     )
     await rejects(
       checkWorkerBundle(
@@ -268,7 +367,7 @@ addEventListener("message", () => postMessage({ type: "reply", requestId: 2, ok:
           'index.html': page('/assets/index-zzzzz.js'),
         }),
       ),
-      /index-zzzzz\.js is not in dist/,
+      /the page's script \/assets\/index-zzzzz\.js is not in dist/,
     )
   })
 
@@ -283,45 +382,33 @@ addEventListener("message", () => postMessage({ type: "reply", requestId: 2, ok:
     )
   })
 
-  test('rejects an entry chunk that does not reference the worker chunk', async () => {
+  test('rejects an entry chunk that constructs a Worker without an address the check can read', async () => {
     await rejects(
       checkWorkerBundle(
-        await complete('other-chunk', {
+        await complete('variable-url', {
+          'assets/index-aaaa.js': `const url="/assets/index-bbbb.js";new Worker(url,{type:"module"});${MARKERS}`,
+        }),
+      ),
+      /constructs a Worker without an address this check can read: expected new Worker/,
+    )
+  })
+
+  test('rejects a Worker whose file is missing from dist or loaded from outside', async () => {
+    await rejects(
+      checkWorkerBundle(
+        await complete('missing-chunk', {
           'assets/index-aaaa.js': entryChunk('index-ccccc.js'),
         }),
       ),
-      /does not reference the worker chunk index-bbbb\.js/,
+      /the Worker that the entry chunk index-aaaa\.js constructs \/assets\/index-ccccc\.js is not in dist/,
     )
-  })
-
-  test('rejects a dist with no worker chunk of its own', async () => {
-    // 只有入口 chunk 带标记：Worker 的代码没有被打进单独的 chunk
     await rejects(
       checkWorkerBundle(
-        await complete('no-chunk', { 'assets/index-bbbb.js': 'export{};' }),
+        await complete('outside-chunk', {
+          'assets/index-aaaa.js': `const w=new Worker("https://cdn.example.com/worker.js");export{w};${MARKERS}`,
+        }),
       ),
-      /no JavaScript file other than the entry chunk contains both/,
-    )
-  })
-
-  test('a chunk with only one of the two markers is not taken for the worker chunk', async () => {
-    // 真实的产物里可能有只带一部分代码的公共 chunk（例如只有错误码表）：两个标记要同时有才算
-    const result = await checkWorkerBundle(
-      await complete('one-marker', {
-        'assets/index-ccccc.js':
-          'export const codes=["ERR_RANGE_NOT_SUPPORTED"];',
-      }),
-      { probeTimeoutMs: 3000 },
-    )
-    assert.equal(result.workerChunk, 'assets/index-bbbb.js')
-  })
-
-  test('rejects a dist with more than one candidate', async () => {
-    await rejects(
-      checkWorkerBundle(
-        await complete('two-chunks', { 'assets/index-ccccc.js': LIVE_CHUNK }),
-      ),
-      /more than one JavaScript file looks like the worker chunk/,
+      /the Worker that the entry chunk index-aaaa\.js constructs https:\/\/cdn\.example\.com\/worker\.js is outside dist/,
     )
   })
 

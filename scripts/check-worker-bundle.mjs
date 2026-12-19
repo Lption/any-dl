@@ -6,16 +6,18 @@
  *
  * 检查三件事，缺一不可：
  *
- * 1. `index.html` 引用的入口 chunk 里构造了 Worker（`new Worker`），并且引用了 worker chunk 的文件名；
- * 2. 除了入口 chunk，有一个 JS 文件同时含 `ERR_RANGE_NOT_SUPPORTED` 与数据库名 `large-file-download-in-web`。
- *    那才是 worker chunk，说明包的代码确实被打进去了。入口 chunk 自己也可能带这两个字符串（manager 的错误码表
- *    与调试日志前缀），所以把它排除在外；
- * 3. 把这个 worker chunk 加载进一个 Worker 环境之后，它会自举并应答命令。`src/worker/index.js` 靠模块尾部的顶层
- *    语句自举，而 `package.json` 声明了 `"sideEffects": false`。只查字符串查不出这条语句有没有被打包工具摇掉，
- *    所以真的加载一次：把 dist 里的 JS 文件写进一个临时目录，在 Node 的 worker 线程里给它一个 `self`（消息转发到
- *    线程端口）和 fake-indexeddb，发一条 `list`，等它的应答。
+ * 1. `index.html` 引用的每个脚本都是 dist 里的文件，那是入口 chunk；
+ * 2. 入口 chunk 里每一处 `new Worker("<地址>")`（或 `new Worker(new URL("<地址>", import.meta.url))`）指向的 JS 文件
+ *    同时含 `ERR_RANGE_NOT_SUPPORTED` 与数据库名 `large-file-download-in-web`。那是 worker chunk，说明包的代码确实被打进
+ *    去了。按入口 chunk 构造 Worker 的地址找，不按字符串全盘找：一页可以构造好几个 Worker（`examples/vite` 有两种
+ *    接入方式），别的 chunk 也可能带着这两个字符串（manager 的错误码表与调试日志前缀）；
+ * 3. 每个 worker chunk 加载进一个 Worker 环境之后都会自举并应答命令。`src/worker/index.js` 靠模块尾部的顶层语句
+ *    自举，只查字符串查不出这条语句有没有被打包工具摇掉，所以真的加载一次：把 dist 里的 JS 文件写进一个临时目录，
+ *    在 Node 的 worker 线程里给它一个 `self`（消息转发到线程端口）和 fake-indexeddb，发一条 `list`，等它的应答。
+ *    使用方在自己的 Worker 文件里 `import 'large-file-download-in-web/worker'` 时，这一行能不能留住取决于包的
+ *    `sideEffects`（`package.json` 把入口列为例外），`examples/vite/download.worker.js` 守的就是这个。
  *
- * 通过时打印 worker chunk 的相对路径，退出码 0；断言不成立退出码 1；用法错误退出码 2。第 3 项要用到开发依赖
+ * 通过时打印每个 worker chunk 的相对路径，退出码 0；断言不成立退出码 1；用法错误退出码 2。第 3 项要用到开发依赖
  * fake-indexeddb（测试也在用它）。
  *
  * 断言部分（`checkWorkerBundle`）与命令行入口（`main`）分开导出，`tests/check-worker-bundle.test.js` 用假的 dist
@@ -47,8 +49,15 @@ import { Worker } from 'node:worker_threads'
 
 /** `index.html` 里带 `src` 的 `<script>` */
 const SCRIPT_TAG = /<script\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>/gi
+/**
+ * 入口 chunk 里构造 Worker 的两种写法：`new Worker("<地址>")`、`new Worker(new URL("<地址>", import.meta.url))`
+ * （Vite 的 IIFE 与 ES 两种 worker 格式、Rollup 自己的写法都是这两样）。地址是变量时认不出来，按断言不成立处理。
+ */
+const WORKER_URL = /new Worker\s*\(\s*(?:new URL\s*\(\s*)?["']([^"']+)["']/g
 /** worker chunk 里必须同时出现的两个字符串：一个错误码与数据库名 */
 const WORKER_MARKERS = ['ERR_RANGE_NOT_SUPPORTED', 'large-file-download-in-web']
+/** 当作 JS 读的文件 */
+const JS_FILE = /\.[cm]?js$/
 /** worker chunk 加载后多久不应答就判为没有自举 */
 const PROBE_TIMEOUT_MS = 5000
 /** 带进错误信息里的子进程输出上限 */
@@ -96,18 +105,20 @@ async function listFiles(dir, prefix = '') {
 }
 
 /**
- * `<script src>` 的地址换算成 dist 目录里的相对路径。相对地址按页面在 dist 里的位置解析，查询串与片段不算；
- * 站外的地址不行。页面部署在子路径下时地址会多出一段前缀（Vite 的 `base`），找不到时按「地址以文件路径结尾」去找。
+ * 一个地址（页面的 `<script src>`，或入口 chunk 里构造 Worker 的地址）换算成 dist 目录里的相对路径。相对地址按页面
+ * 在 dist 里的位置解析，查询串与片段不算；站外的地址不行。页面部署在子路径下时地址会多出一段前缀（Vite 的 `base`），
+ * 找不到时按「地址以文件路径结尾」去找。
  *
  * @param {string} src
  * @param {string} page 这个页面在 dist 里的路径
  * @param {string[]} files dist 目录里的全部文件
+ * @param {string} what 这个地址属于谁，用在出错时的说明里
  * @returns {string}
  * @throws {CheckError}
  */
-function toDistPath(src, page, files) {
+function toDistPath(src, page, files, what) {
   if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src)) {
-    throw new CheckError(`the page loads a script from outside dist: ${src}`)
+    throw new CheckError(`${what} ${src} is outside dist`)
   }
   const pageDir = page.slice(0, page.lastIndexOf('/') + 1)
   const { pathname } = new URL(
@@ -116,18 +127,18 @@ function toDistPath(src, page, files) {
   )
   const wanted = pathname.replace(/^\/+/, '')
   if (wanted === '') {
-    throw new CheckError(`the page's script ${src} has no path`)
+    throw new CheckError(`${what} ${src} has no path`)
   }
   const hits = files.includes(wanted)
     ? [wanted]
     : files.filter((file) => wanted.endsWith(`/${file}`))
   const hit = hits[0]
   if (hit === undefined) {
-    throw new CheckError(`the page's script ${src} is not in dist`)
+    throw new CheckError(`${what} ${src} is not in dist`)
   }
   if (hits.length > 1) {
     throw new CheckError(
-      `the page's script ${src} matches more than one file: ${hits.join(', ')}`,
+      `${what} ${src} matches more than one file: ${hits.join(', ')}`,
     )
   }
   return hit
@@ -294,8 +305,8 @@ globalThis.removeEventListener = target.removeEventListener.bind(target)
  *
  * @param {string} distDir 构建产物目录的绝对路径
  * @param {{ probeTimeoutMs?: number }} [options]
- * @returns {Promise<{ entry: string[], workerChunk: string, reply: Record<string, unknown> }>}
- *          入口 chunk 与 worker chunk 相对 dist 目录的路径，以及 worker chunk 对 `list` 的应答
+ * @returns {Promise<{ entry: string[], workerChunks: string[], replies: Record<string, unknown>[] }>}
+ *          入口 chunk 与每个 worker chunk 相对 dist 目录的路径，以及每个 worker chunk 对 `list` 的应答（顺序相同）
  * @throws {CheckError}
  */
 export async function checkWorkerBundle(distDir, options = {}) {
@@ -317,33 +328,20 @@ export async function checkWorkerBundle(distDir, options = {}) {
   if (scripts.length === 0) {
     throw new CheckError(`${page} does not load any script`)
   }
-  const entry = scripts.map((src) => toDistPath(src, page, files))
+  const entry = scripts.map((src) =>
+    toDistPath(src, page, files, "the page's script"),
+  )
 
   /** @type {Map<string, string>} dist 里每个 JS 文件的内容 */
   const sources = new Map()
   for (const file of files) {
-    if (file.endsWith('.js')) {
+    if (JS_FILE.test(file)) {
       sources.set(file, await readFile(join(distDir, file), 'utf8'))
     }
   }
-  const hasMarkers = (/** @type {string} */ text) =>
-    WORKER_MARKERS.every((marker) => text.includes(marker))
-  const candidates = [...sources]
-    .filter(([file, text]) => !entry.includes(file) && hasMarkers(text))
-    .map(([file]) => file)
-  const workerChunk = candidates[0]
-  if (workerChunk === undefined) {
-    throw new CheckError(
-      `no JavaScript file other than the entry chunk contains both ${WORKER_MARKERS.join(' and ')}: the worker was not bundled into a chunk of its own`,
-    )
-  }
-  if (candidates.length > 1) {
-    throw new CheckError(
-      `more than one JavaScript file looks like the worker chunk: ${candidates.join(', ')}`,
-    )
-  }
 
-  const workerName = basename(workerChunk)
+  /** @type {string[]} worker chunk 相对 dist 目录的路径，按入口 chunk 里出现的先后，不重复 */
+  const workerChunks = []
   for (const file of entry) {
     const text = sources.get(file) ?? ''
     if (!text.includes('new Worker')) {
@@ -351,9 +349,28 @@ export async function checkWorkerBundle(distDir, options = {}) {
         `the entry chunk ${file} does not construct a Worker (no "new Worker")`,
       )
     }
-    if (!text.includes(workerName)) {
+    const urls = [...text.matchAll(WORKER_URL)].map((match) => match[1] ?? '')
+    if (urls.length === 0) {
       throw new CheckError(
-        `the entry chunk ${file} does not reference the worker chunk ${workerName}`,
+        `the entry chunk ${file} constructs a Worker without an address this check can read: expected new Worker("<url>") or new Worker(new URL("<url>", import.meta.url))`,
+      )
+    }
+    for (const url of urls) {
+      const chunk = toDistPath(
+        url,
+        page,
+        files,
+        `the Worker that the entry chunk ${basename(file)} constructs`,
+      )
+      if (!workerChunks.includes(chunk)) workerChunks.push(chunk)
+    }
+  }
+  for (const chunk of workerChunks) {
+    const text = sources.get(chunk) ?? ''
+    const missing = WORKER_MARKERS.filter((marker) => !text.includes(marker))
+    if (missing.length > 0) {
+      throw new CheckError(
+        `the worker chunk ${chunk} does not contain ${missing.join(' nor ')}: the library's worker code is not in it. If it was imported into a worker file of the consuming project, check that the package's "sideEffects" still lists its worker entry`,
       )
     }
   }
@@ -371,11 +388,16 @@ export async function checkWorkerBundle(distDir, options = {}) {
       await mkdir(dirname(target), { recursive: true })
       await writeFile(target, text)
     }
-    const { reply } = await probeWorkerChunk(
-      join(stage, workerChunk),
-      probeTimeoutMs,
-    )
-    return { entry, workerChunk, reply }
+    /** @type {Record<string, unknown>[]} */
+    const replies = []
+    for (const chunk of workerChunks) {
+      const { reply } = await probeWorkerChunk(
+        join(stage, chunk),
+        probeTimeoutMs,
+      )
+      replies.push(reply)
+    }
+    return { entry, workerChunks, replies }
   } finally {
     await rm(stage, { recursive: true, force: true })
   }
@@ -405,9 +427,14 @@ export async function main(args) {
         ? join(distDir, file)
         : rel.split(sep).join('/')
     }
-    console.log(`worker chunk: ${shown(result.workerChunk)}`)
+    for (const chunk of result.workerChunks) {
+      console.log(`worker chunk: ${shown(chunk)}`)
+    }
+    const names = result.entry.map(shown).join(', ')
     console.log(
-      `entry chunk ${result.entry.map(shown).join(', ')} constructs it; loaded in a worker thread, the chunk bootstraps and answers a command`,
+      result.workerChunks.length === 1
+        ? `entry chunk ${names} constructs it; loaded in a worker thread, the chunk bootstraps and answers a command`
+        : `entry chunk ${names} constructs them; loaded in worker threads, the chunks bootstrap and answer a command`,
     )
     return 0
   } catch (error) {
