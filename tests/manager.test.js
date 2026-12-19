@@ -2875,16 +2875,15 @@ describe('cancel()', () => {
       [true, 'options'],
       [null, 'options'],
     ]
+    // 不靠 await：选项若被放过，cancel 会被转发给 Worker，脚本不应答，那样要等到测试超时才发现
     for (const [options, name] of cases) {
-      const error = await h.manager
-        .cancel('task-1', /** @type {any} */ (options))
-        .then(
-          () => null,
-          (/** @type {any} */ reason) => reason,
-        )
-      assert.ok(error instanceof DownloadError, `${name}: expected a rejection`)
-      assert.equal(error.code, 'ERR_INVALID_TASK')
-      assert.ok(error.message.includes(name))
+      const outcome = track(
+        h.manager.cancel('task-1', /** @type {any} */ (options)),
+      )
+      await h.clock.flush()
+      assertRejected(outcome, 'ERR_INVALID_TASK')
+      const reason = /** @type {DownloadError} */ (outcome.reason)
+      assert.ok(reason.message.includes(name))
     }
     assert.equal(h.pool.workers.length, 0)
   })
