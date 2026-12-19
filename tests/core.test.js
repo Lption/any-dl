@@ -2580,14 +2580,16 @@ describe('createCore · several tasks and the task lock', () => {
   // TC-114
   it('cancel arriving after the run has ended takes the not-running path: it takes the lock again and cleans up', async () => {
     const h = createHarness()
-    // 运行以 paused 结束（这里用 401 触发；看门狗判定的停滞要到运行内恢复才实现）
-    h.serve('a', contentOf(3000), { failStarts: [0], failStatus: 401 })
+    // 运行因停滞以 paused 结束：请求发出后既没有响应头也没有字节，看门狗在预算用尽时结束它
+    h.serve('a', contentOf(3000), { stall: 'headers' })
     const file = createFakeFile({ exists: false })
     await h.start(
       task('A', { url: 'a', fileSize: 3000, fileHandle: file.handle }),
+      BUDGET,
     )
     const ended = await h.terminal('A')
     assert.equal(ended.type, 'paused')
+    assert.deepEqual(pick(ended.error, ['code']), { code: 'ERR_CHUNK_FAILED' })
     assert.deepEqual(h.locks.requests, [{ name: lockName('A'), granted: true }])
 
     const reply = await h.replyTo(
