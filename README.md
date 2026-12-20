@@ -331,7 +331,7 @@ npm run example
 
 **取消与存储故障**
 
-- 取消时删除记录的那一步遇到 IndexedDB 故障，`cancel()` reject `ERR_STORAGE`，任务以 `paused`（`ERR_STORAGE`）结束，记录还在，再调一次 `cancel()` 可以完成。
+- 取消时读记录或删记录的那一步遇到 IndexedDB 故障，`cancel()` reject `ERR_STORAGE`，任务以 `paused`（`ERR_STORAGE`）结束，记录还在，再调一次 `cancel()` 可以完成。任务在启动阶段（`start()` 还没有返回）被取消的不算一次运行，这种情况下清理失败没有终态事件，以 `cancel()` 的 reject 为准。
 
 ### `.crswap` 与复制代价的实测
 
