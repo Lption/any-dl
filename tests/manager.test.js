@@ -3659,6 +3659,114 @@ describe('manager × real core, in process', () => {
     ])
   })
 
+  // 做法 (c) 接受的代价（用户裁决补的用例）：回读被挂住的那条清理在放行之前不应答，它的 cancel() 在主线程那边
+  // 先以 ERR_TIMEOUT 结束；另一条清理的回读照常结束，它认领、补发、应答 ERR_STORAGE。补发仍然恰好一条、带 task。
+  test('two overlapping cancels while one cleanup cannot read its chunks back: that cancel() ends with ERR_TIMEOUT, the other with ERR_STORAGE, and one paused with a task is still posted', async () => {
+    /** 放行被挂住的那一次回读 */
+    let open = () => {}
+    /** 是否已经挂住过一次（只挂第一条清理的回读） */
+    let hung = false
+    const h = createIntegration({
+      wrapStore: (store) => ({
+        ...store,
+        getChunks: (/** @type {string} */ id) => {
+          if (!h.workers.some((worker) => worker.sentOf('cancel').length > 0)) {
+            return store.getChunks(id)
+          }
+          if (!hung) {
+            // 第一条清理的回读一直挂着，直到测试放行
+            hung = true
+            return /** @type {Promise<import('../src/types.js').ChunkRecord[]>} */ (
+              new Promise((resolve, reject) => {
+                open = () => store.getChunks(id).then(resolve, reject)
+              })
+            )
+          }
+          // 第二条清理的回读到之后的任务才失败
+          return /** @type {Promise<import('../src/types.js').ChunkRecord[]>} */ (
+            new Promise((_, reject) =>
+              h.clock.setTimer(
+                () =>
+                  reject(
+                    new DownloadError(
+                      'ERR_STORAGE',
+                      'Injected failure on getChunks',
+                    ),
+                  ),
+                1000,
+              ),
+            )
+          )
+        },
+      }),
+    })
+    const content = contentOf(2 * CHUNK)
+    // 第一片一直停在在途，第二片正常下完
+    h.serve(content, { stallStarts: [0] })
+    const file = createFakeFile({ exists: false })
+    // 请求超时调短：回读挂住的那条 cancel() 等不到应答，以 ERR_TIMEOUT 结束；另一条的应答在 1000 ms 之内到达
+    const manager = h.createManager({ requestTimeoutMs: 5000 })
+    const events = collect(manager)
+    /** 事件与两次 `cancel()` 的落定，按到达顺序 */
+    const order = /** @type {string[]} */ ([])
+    manager.on('paused', (payload) => {
+      order.push(`paused ${'task' in payload ? 'with' : 'without'} a task`)
+    })
+    /** @type {(string | undefined)[]} */
+    const outcomes = []
+    /** @param {number} index 第几个 `cancel()`，从 0 数 */
+    const settled = (index) => (/** @type {{ code?: string }} */ failure) => {
+      outcomes[index] = failure.code ?? 'resolved'
+      order.push(`cancel #${index + 1} ${failure.code ?? 'resolved'}`)
+    }
+    await manager.start(
+      newTask(file, { fileSize: content.byteLength, chunkSize: CHUNK }),
+    )
+    // 第二片已落库：之后除了取消时的清理，不再有落库
+    await until(h.clock, () => h.memory.chunkStarts('task-1').length === 1)
+    // 接下来两次 apply 就是两条清理各自删记录的那一次：都失败
+    h.memory.failApplies.add(h.memory.applies.length + 1)
+    h.memory.failApplies.add(h.memory.applies.length + 2)
+
+    // 两个 cancel() 都不等对方：两条 cancel 命令在运行落定之前先后到达 Worker
+    manager.cancel('task-1', { removeFile: false }).then(undefined, settled(0))
+    manager.cancel('task-1', { removeFile: false }).then(undefined, settled(1))
+    await until(
+      h.clock,
+      () => outcomes[0] !== undefined && outcomes[1] !== undefined,
+    )
+
+    // 一条 cancel() 等不到应答，以 ERR_TIMEOUT 结束；另一条 ERR_STORAGE。哪一条是哪一种取决于谁先读完分片，
+    // 这里不断言；Worker 只收到两条 cancel（迟到的第三条会走未运行的路径并成功）
+    assert.deepEqual([...outcomes].sort(), ['ERR_STORAGE', 'ERR_TIMEOUT'])
+    assert.equal(
+      h.workers.flatMap((worker) => worker.sentOf('cancel')).length,
+      2,
+    )
+    // 补发仍然恰好一条，是这次运行唯一的终态事件；Worker 的事件不带 task，manager 补上最近一次 progress 的快照。
+    // 它先于那条 ERR_STORAGE 的落定到达监听器
+    assert.deepEqual(terminalsOf(events), [['paused', 'task-1']])
+    assert.deepEqual(events.of('cancelled'), [])
+    const paused = events.of('paused')
+    assert.equal(paused.length, 1)
+    assert.equal(paused[0].reason, 'error')
+    assert.ok(paused[0].error instanceof DownloadError)
+    assert.equal(paused[0].error.code, 'ERR_STORAGE')
+    assert.deepEqual(paused[0].task, events.of('progress').at(-1)?.task)
+    assert.equal(order.length, 3)
+    assert.equal(order[0], 'paused with a task')
+    assert.notEqual(h.memory.task('task-1'), undefined)
+
+    // 放行之后：被挂住的那条清理回读结束，认领不到，只补来一条迟到的应答；请求早已超时，应答被丢弃，
+    // 事件与两个结局都不变
+    open()
+    await h.clock.flush()
+    assert.deepEqual(terminalsOf(events), [['paused', 'task-1']])
+    assert.deepEqual(events.of('cancelled'), [])
+    assert.equal(order.length, 3)
+    assert.deepEqual([...outcomes].sort(), ['ERR_STORAGE', 'ERR_TIMEOUT'])
+  })
+
   test('rejects ERR_ALREADY_RUNNING for a task another manager of the page is running', async () => {
     // 架构 B6 / 2.5【修订】：另一个标签页正在运行 → Worker 的锁检查回复 ERR_ALREADY_RUNNING，原样 reject
     const h = createIntegration()

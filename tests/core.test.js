@@ -2426,6 +2426,55 @@ describe('createCore · two cancels that overlap before the run settles', () => 
       `two overlapping cancels while storage is healthy: ${cancelled.length} cancelled event(s) for this run`,
     )
   })
+
+  // 做法 (c) 接受的代价（用户裁决补的用例）：两条清理都要等自己的回读结束才认领、才应答。回读被挂住的那条清理
+  // 在放行之前不应答——主线程那边它的 cancel() 因此可能先以 ERR_TIMEOUT 结束（联调里有对应的用例）。
+  it('a cleanup whose read-back of the chunks is held answers only once it is released, while the other cleanup claims and posts', async () => {
+    const h = createHarness()
+    h.serve('a', contentOf(5000), { stallStarts: [0, 1000] })
+    const file = createFakeFile({ content: new Uint8Array(0) })
+    await h.start(
+      task('A', { url: 'a', fileSize: 5000, fileHandle: file.handle }),
+      OPTIONS,
+    )
+    await h.until(() => h.memory.chunkStarts('A').length === 1)
+    h.memory.failApplies.add(h.memory.applies.length + 1)
+    h.memory.failApplies.add(h.memory.applies.length + 2)
+    // 挂住接下来的一次分片回读：先失败的那条清理的那一次
+    const open = h.holdStore('getChunks')
+
+    const first = h.send({ type: 'cancel', id: 'A' })
+    const second = h.send({ type: 'cancel', id: 'A' })
+
+    // 放行之前：另一条清理的回读已经结束，它认领、补发、应答；回读被挂住的那条认领不到，也不应答
+    errorOf(await h.replyTo(second), 'ERR_STORAGE')
+    assert.equal(replyPosted(h, first), false)
+    const paused = h.events('A', 'paused')
+    assert.equal(paused.length, 1)
+    assert.deepEqual(
+      [paused[0]?.reason, paused[0]?.error?.code, paused[0]?.task],
+      ['error', 'ERR_STORAGE', h.events('A', 'progress').at(-1)?.task],
+    )
+
+    // 放行之后：被挂住的那条清理回读结束，认领不到，只应答；补发仍然只有一次，而且先于两个应答
+    open()
+    errorOf(await h.replyTo(first), 'ERR_STORAGE')
+    assert.equal(h.events('A', 'paused').length, 1)
+    assert.deepEqual(h.events('A', 'cancelled'), [])
+    assert.deepEqual(postedOrder(h, 'A', first, second), [
+      'paused',
+      'reply',
+      'reply',
+    ])
+    assert.deepEqual(
+      terminalsOf(h, 'A').map((event) => event.type),
+      ['paused'],
+    )
+    assert.ok(h.memory.task('A'))
+    assert.deepEqual(h.core.getRunningIds(), [])
+    await microtasks()
+    assert.equal(h.locks.held(lockName('A')), false)
+  })
 })
 
 describe('createCore · list and get', () => {
