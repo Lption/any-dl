@@ -1022,6 +1022,11 @@ export function createDownloadManager(options) {
    * 按 2.3 的设计，运行中任务的取消不会得到这个应答，所以 id 若还在运行集合里，说明 Worker 侧的运行
    * 已经结束、终态事件还在路上：先移出，不留幽灵条目（事件到达时再做一次移出，是空操作）。
    *
+   * Worker 以 `ERR_STORAGE` 应答时同样移出。这个应答只可能出自 Worker 的清理（读记录或删记录落库失败），
+   * 而清理只在那次运行结束之后才做，Worker 这时不发 `cancelled`。不移出的话，这个 id 会被当成一直在运行：
+   * `start()`、`resume()` 得到不实的 `ERR_ALREADY_RUNNING`，`destroy()` 与崩溃处理还会为它发一条并不属实的
+   * `paused`。记录还在，再调一次 `cancel()` 可以完成。
+   *
    * @param {string} id
    * @param {{ removeFile?: boolean }} [options]
    * @returns {Promise<{ fileRemoved: boolean, outcome?: 'completed' }>}
@@ -1066,7 +1071,13 @@ export function createDownloadManager(options) {
       return reply
     } catch (error) {
       const failure = toDownloadError(error)
-      if (failure.code === ERROR_CODES.ERR_ALREADY_RUNNING) forget(id)
+      // 这两个应答都说明 Worker 侧已经没有这个任务在跑：移出运行集合，不留幽灵条目
+      if (
+        failure.code === ERROR_CODES.ERR_ALREADY_RUNNING ||
+        failure.code === ERROR_CODES.ERR_STORAGE
+      ) {
+        forget(id)
+      }
       throw failure
     }
   }

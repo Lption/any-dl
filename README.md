@@ -332,7 +332,6 @@ npm run example
 **取消与存储故障**
 
 - 取消时删除记录的那一步遇到 IndexedDB 故障，`cancel()` reject `ERR_STORAGE`，记录还在，再调一次 `cancel()` 可以完成。
-- 一个已知的边角：运行中的任务取消时，如果故障发生在这一步，任务不会发 `cancelled` 事件，管理器内部仍把它当作运行中。之后对它 `start()`、`resume()` 都会得到 `ERR_ALREADY_RUNNING`，`destroy()` 或 Worker 崩溃时还会为它发一条并不属实的 `paused`。再调一次 `cancel()` 即可恢复。
 
 ### `.crswap` 与复制代价的实测
 
