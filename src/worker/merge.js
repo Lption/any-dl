@@ -6,9 +6,8 @@
  * 不碰 `self`、IndexedDB 与锁。
  */
 
-import { DownloadError } from '../errors.js'
+import { DownloadError, ignore } from '../errors.js'
 import { contiguousPrefix } from './ranges.js'
-import { ignore } from './chunk.js'
 
 /** @typedef {import('../types.js').PermFileHandle} PermFileHandle */
 /** @typedef {import('../types.js').Store} Store */

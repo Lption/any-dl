@@ -3,6 +3,9 @@
  *
  * `code` 是稳定的字符串，使用方据它分支；`httpStatus`、`expectedSize`、`actualSize`
  * 只在个别错误码下有值（见方案 3.7 的错误模型表）。
+ *
+ * 另有 `ignore()`：两侧都要用的小工具。按架构 2.1 的依赖方向，它只能定义在两侧都允许依赖的模块里，
+ * `worker/chunk.js` 再导出它，Worker 侧的调用点照旧从那里取。
  */
 
 /**
@@ -122,4 +125,18 @@ export function toDownloadError(value, fallbackCode = 'ERR_WORKER') {
       cause: value,
     },
   )
+}
+
+/**
+ * 吞掉一个不等待的 promise 的失败：`.catch(() => {})`。
+ *
+ * 尽力而为的 `cancel()`、`abort()`、`remove()` 在流或文件已经出错时会返回 rejected promise，
+ * 不吞掉就是 `unhandledrejection`：Worker 里会被入口当成状态机失控，放大成「所有任务暂停」，
+ * 主线程上是页面里的一条未处理 rejection。所以库里不等待的 promise 只允许出现在这里。
+ *
+ * @param {unknown} promise
+ * @returns {Promise<void>}
+ */
+export function ignore(promise) {
+  return /** @type {Promise<void>} */ (Promise.resolve(promise).catch(() => {}))
 }

@@ -7,7 +7,11 @@
  */
 
 import { CONSTANTS } from '../defaults.js'
-import { DownloadError } from '../errors.js'
+import { DownloadError, ignore } from '../errors.js'
+
+// `ignore()` 定义在两侧共用的 `errors.js`：主线程也要用它，而架构 2.1 不允许 `manager.js` import `src/worker/*`。
+// 这里再导出，Worker 侧的调用点照旧从 `chunk.js` 取
+export { ignore }
 
 /** @typedef {import('../types.js').ByteRange} ByteRange */
 /** @typedef {import('../types.js').Chunk} Chunk */
@@ -40,20 +44,6 @@ import { DownloadError } from '../errors.js'
  */
 const CONTENT_RANGE =
   /^[ \t]*bytes[ \t]+(?:(\d+)-(\d+)|\*)[ \t]*\/[ \t]*(\d+|\*)[ \t]*$/i
-
-/**
- * 吞掉一个不等待的 promise 的失败：`.catch(() => {})`。
- *
- * 尽力而为的 `cancel()`、`abort()` 在流已经出错时会返回 rejected promise，不吞掉就是
- * `unhandledrejection`，会被 Worker 入口当成状态机失控，放大成「所有任务暂停」。
- * 所以库里的不等待的 promise 只允许出现在这里。
- *
- * @param {unknown} promise
- * @returns {Promise<void>}
- */
-export function ignore(promise) {
-  return /** @type {Promise<void>} */ (Promise.resolve(promise).catch(() => {}))
-}
 
 /**
  * 解析 `Content-Range` 头。

@@ -14,7 +14,12 @@
  */
 
 import { DEFAULTS, resolveRunOptions } from './defaults.js'
-import { DownloadError, ERROR_CODES, toDownloadError } from './errors.js'
+import {
+  DownloadError,
+  ERROR_CODES,
+  ignore,
+  toDownloadError,
+} from './errors.js'
 import { createEmitter } from './emitter.js'
 import {
   TERMINAL_EVENTS,
@@ -23,7 +28,6 @@ import {
   deserializeError,
   serializeError,
 } from './protocol.js'
-import { ignore } from './worker/chunk.js'
 
 /** @typedef {import('./types.js').CancelReply} CancelReply */
 /** @typedef {import('./types.js').CommandType} CommandType */
