@@ -177,7 +177,7 @@ npm run example
 | `pickDirectory`    | 替换默认的目录选择器，须返回目录句柄。默认是 `showDirectoryPicker({ mode: 'readwrite' })`                                                                    |
 | `defaults`         | 运行参数的默认值，见下表。任务里给了的以任务为准；续传时除了 `chunkSize`（必须与记录一致）也都按那一次调用重新取值。同一个对象可以从 `manager.defaults` 读到 |
 | `requestTimeoutMs` | 每个跨线程请求的超时，默认 `30000`；`0` 表示不超时                                                                                                           |
-| `debug`            | 为 `true` 时在控制台打印与 Worker 收发的消息，默认 `false`                                                                                                   |
+| `debug`            | 为 `true` 时在控制台打印与 Worker 收发的消息，默认 `false`。下载地址的查询串和请求头的值打成 `<redacted>`，凭证不进日志                                      |
 
 ### 方法
 

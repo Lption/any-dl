@@ -225,6 +225,54 @@ function sendFailure(error) {
   return toDownloadError(error)
 }
 
+/** `debug` 日志里代替敏感值的占位符 */
+const REDACTED = '<redacted>'
+
+/**
+ * 下载地址给 `debug` 日志用的写法：查询串与片段换成占位符，之前的原样保留。
+ *
+ * @param {string} url
+ * @returns {string}
+ */
+function redactUrl(url) {
+  const cut = url.search(/[?#]/)
+  return cut < 0 ? url : `${url.slice(0, cut + 1)}${REDACTED}`
+}
+
+/**
+ * 请求头给 `debug` 日志用的写法：只留键名。`Authorization` 之外还可能有别的凭证（`Cookie`、签名头），
+ * 不逐个判断，值一律换成占位符。
+ *
+ * @param {Record<string, unknown>} headers
+ * @returns {Record<string, string>}
+ */
+function redactHeaders(headers) {
+  /** @type {Record<string, string>} */
+  const redacted = {}
+  for (const key of Object.keys(headers)) redacted[key] = REDACTED
+  return redacted
+}
+
+/**
+ * 消息给 `debug` 日志用的副本：`task` 里的 `url`、`headers` 按上面的写法替换，其余原样；
+ * 不带 `task` 的消息原样返回。只影响打印，发给 Worker 的消息不变。
+ *
+ * 库不把下载地址与请求头落盘（方案 3.13 第 10 条），调试日志里也不该有：地址常带签名，请求头常带
+ * `Authorization`，而控制台会被截图、录屏、贴进 issue。
+ *
+ * @param {Record<string, any>} message
+ * @returns {Record<string, any>}
+ */
+function forLog(message) {
+  const task = message.task
+  if (!isObject(task)) return message
+  /** @type {Record<string, any>} */
+  const logged = { ...task }
+  if (typeof task.url === 'string') logged.url = redactUrl(task.url)
+  if (isObject(task.headers)) logged.headers = redactHeaders(task.headers)
+  return { ...message, task: logged }
+}
+
 /**
  * `list` 应答的 `result` 必须是一个对象数组。
  *
@@ -352,7 +400,7 @@ export function createDownloadManager(options) {
   /** @type {Map<number, StartContext>} `start` 请求的清理上下文，键是 `requestId` */
   const startContexts = new Map()
 
-  /** `debug` 打开时把收发的消息打到控制台 */
+  /** `debug` 打开时把收发的消息打到控制台；下载地址的查询串与请求头的值先打成占位符（`forLog`） */
   const log = debug
     ? (/** @type {unknown[]} */ ...args) =>
         env.console?.log?.('[large-file-download-in-web]', ...args)
@@ -427,7 +475,7 @@ export function createDownloadManager(options) {
         error: serializeError(sendFailure(error)),
       })
     }
-    log('→', message)
+    log('→', forLog(message))
     return promise
   }
 
@@ -456,7 +504,7 @@ export function createDownloadManager(options) {
     if (event.target !== workerRef) return
     const message = event.data
     if (!message || typeof message !== 'object') return
-    log('←', message)
+    log('←', forLog(message))
     switch (message.type) {
       case 'reply': {
         tracker.settle(message)

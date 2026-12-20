@@ -857,6 +857,65 @@ describe('debug logging', () => {
     await h.manager.listTasks()
     assert.deepEqual(h.logs, [])
   })
+
+  test('redacts the url query and the header values before logging a start message', async () => {
+    // 审查 R3：调试输出会进截图、录屏和 issue。地址常带签名，请求头常带 Authorization
+    const h = createHarness({ debug: true })
+    await h.manager.start(
+      newTask(newFile(h), {
+        url: 'https://example.com/demo.bin?token=s3cret#frag',
+        headers: { Authorization: 'Bearer s3cret', 'X-Trace': 'trace-me' },
+      }),
+    )
+    // 发给 Worker 的消息原样
+    const [sent] = startMessages(h)
+    assert.ok(sent)
+    assert.equal(
+      sent.task.url,
+      'https://example.com/demo.bin?token=s3cret#frag',
+    )
+    assert.deepEqual(sent.task.headers, {
+      Authorization: 'Bearer s3cret',
+      'X-Trace': 'trace-me',
+    })
+
+    /** 发出的 `start` 消息在日志里的那几份 */
+    const loggedStarts = () =>
+      h.logs
+        .filter(([, arrow]) => arrow === '→')
+        .map(([, , message]) => message)
+        .filter((message) => message.type === 'start')
+    // 日志里的那一份只有两处不同：查询串与片段换成占位符，请求头的值换成占位符
+    assert.deepEqual(loggedStarts(), [
+      {
+        type: 'start',
+        requestId: sent.requestId,
+        task: {
+          ...sent.task,
+          url: 'https://example.com/demo.bin?<redacted>',
+          headers: { Authorization: '<redacted>', 'X-Trace': '<redacted>' },
+        },
+        defaults: h.manager.defaults,
+      },
+    ])
+    // 整段日志里没有凭证
+    const dump = JSON.stringify(h.logs)
+    assert.equal(dump.includes('s3cret'), false)
+    assert.equal(dump.includes('trace-me'), false)
+
+    // 没有查询串的地址原样打印；没给请求头时日志里也没有这一项
+    await h.manager.start(
+      newTask(newFile(h), {
+        id: 'task-2',
+        url: 'https://example.com/plain.bin',
+      }),
+    )
+    assert.equal(loggedStarts().length, 2)
+    const second = loggedStarts()[1]
+    assert.ok(second)
+    assert.equal(second.task.url, 'https://example.com/plain.bin')
+    assert.equal('headers' in second.task, false)
+  })
 })
 
 describe('isSupported', () => {

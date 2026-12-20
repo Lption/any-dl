@@ -67,7 +67,7 @@ export {}
  * @property {'directory' | 'save-file'} [pickerMode] 新建任务的默认保存方式，默认 `'directory'`
  * @property {RunOptionDefaults} [defaults] 运行参数的默认值，只影响之后新建的任务
  * @property {number} [requestTimeoutMs] 每个跨线程请求的超时（毫秒），默认 30000；`0` 表示不超时
- * @property {boolean} [debug] 为 `true` 时在控制台打印收发的消息
+ * @property {boolean} [debug] 为 `true` 时在控制台打印收发的消息；下载地址的查询串与请求头的值打成占位符
  * @property {ManagerEnv} [env] manager 读到的全局对象（定时器、控制台、能力探测），缺省是 `globalThis`。注入点，不进入公开文档
  */
 
