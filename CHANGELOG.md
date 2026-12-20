@@ -14,6 +14,7 @@
 - 服务器截短单次 `Range` 长度时自动按实际长度重新规划；不可重试的 HTTP 状态（401、403、404 等）在同批其余分片下完后立即暂停。
 - `fileSize` 可选：未传时从首个响应推断。续传时给的 `fileSize`、或服务器报告的总大小与记录不一致时进度重置：前者在 `started` 事件里以 `reset` 标出，后者以 `paused(ERR_SIZE_MISMATCH)` 通知。
 - 七个事件：`started`、`progress`、`completed`、`paused`、`cancelled`、`error`、`workererror`；每次运行有且只有一个终态事件。
+- 运行中的任务被取消、而清理时 IndexedDB 读写失败：任务以 `paused`（`ERR_STORAGE`）结束，`cancel()` 照样 reject `ERR_STORAGE`。记录还在，再调一次 `cancel()` 可以完成。
 - `DownloadError` 与 22 个错误码（`ERROR_CODES`）。
 - `isSupported()` 能力检查，`start()` 的前置检查与它相同。
 - 无打包器示例页和支持 Range 的演示服务器（`npm run example`）。
