@@ -3569,6 +3569,96 @@ describe('manager × real core, in process', () => {
     assert.equal(server.requests.length, 2)
   })
 
+  // 审查第 3 轮 N1（用户裁决，做法 (c)）：两条 cancel 在运行落定之前重叠到达时，补发只有一次，而且先于两个应答到达。
+  // 认领不到补发的那条清理要等自己的回读结束才回复；分片读不回来（读要花一点时间，真实的 IndexedDB 就是这样）时
+  // Worker 的事件不带 task，由 manager 用记住的最近一次快照补上——补发先到，快照还在。
+  // 认领若放在回读之前，这条清理会立刻应答 ERR_STORAGE，cancel() 的 catch 把任务移出运行集合，补发就无从补 task。
+  test('two overlapping cancels whose cleanup fails in storage: one paused with a task reaches the listener ahead of both ERR_STORAGE answers', async () => {
+    const h = createIntegration({
+      wrapStore: (store) => ({
+        ...store,
+        // cancel 命令发出之后，清理回读分片的那一次要到之后的任务才失败
+        getChunks: (/** @type {string} */ id) =>
+          h.workers.some((worker) => worker.sentOf('cancel').length > 0)
+            ? /** @type {Promise<import('../src/types.js').ChunkRecord[]>} */ (
+                new Promise((_, reject) =>
+                  h.clock.setTimer(
+                    () =>
+                      reject(
+                        new DownloadError(
+                          'ERR_STORAGE',
+                          'Injected failure on getChunks',
+                        ),
+                      ),
+                    1000,
+                  ),
+                )
+              )
+            : store.getChunks(id),
+      }),
+    })
+    const content = contentOf(2 * CHUNK)
+    // 第一片一直停在在途，第二片正常下完
+    h.serve(content, { stallStarts: [0] })
+    const file = createFakeFile({ exists: false })
+    const manager = h.createManager()
+    const events = collect(manager)
+    /** 事件与两次 `cancel()` 的落定，按到达顺序 */
+    const order = /** @type {string[]} */ ([])
+    manager.on('paused', (payload) => {
+      order.push(`paused ${'task' in payload ? 'with' : 'without'} a task`)
+    })
+    /** @type {(string | undefined)[]} */
+    const outcomes = []
+    /** @param {number} index 第几个 `cancel()`，从 0 数 */
+    const settled = (index) => (/** @type {{ code?: string }} */ failure) => {
+      outcomes[index] = failure.code ?? 'resolved'
+      order.push(`cancel #${index + 1} ${failure.code ?? 'resolved'}`)
+    }
+    await manager.start(
+      newTask(file, { fileSize: content.byteLength, chunkSize: CHUNK }),
+    )
+    // 第二片已落库：之后除了取消时的清理，不再有落库
+    await until(h.clock, () => h.memory.chunkStarts('task-1').length === 1)
+    // 接下来两次 apply 就是两条清理各自删记录的那一次：都失败
+    h.memory.failApplies.add(h.memory.applies.length + 1)
+    h.memory.failApplies.add(h.memory.applies.length + 2)
+
+    // 两个 cancel() 都不等对方：两条 cancel 命令在运行落定之前先后到达 Worker
+    manager.cancel('task-1', { removeFile: false }).then(undefined, settled(0))
+    manager.cancel('task-1', { removeFile: false }).then(undefined, settled(1))
+    await until(
+      h.clock,
+      () => outcomes[0] !== undefined && outcomes[1] !== undefined,
+    )
+
+    // 重叠成立：两条命令走的都是运行中的那条路径，都因清理落库失败而应答（迟到的第三条会走未运行的路径，
+    // 那一次删记录成功，得到 cancelled）
+    assert.deepEqual(outcomes, ['ERR_STORAGE', 'ERR_STORAGE'])
+    assert.equal(
+      h.workers.flatMap((worker) => worker.sentOf('cancel')).length,
+      2,
+    )
+    // 补发恰好一条，是这次运行唯一的终态事件；两条清理都没有完成，记录还在
+    assert.deepEqual(terminalsOf(events), [['paused', 'task-1']])
+    assert.deepEqual(events.of('cancelled'), [])
+    assert.notEqual(h.memory.task('task-1'), undefined)
+    // Worker 的事件不带 task（分片读不回来），manager 补上的是最近一次 progress 的快照
+    const paused = events.of('paused')
+    assert.equal(paused.length, 1)
+    assert.equal(paused[0].reason, 'error')
+    assert.ok(paused[0].error instanceof DownloadError)
+    assert.equal(paused[0].error.code, 'ERR_STORAGE')
+    assert.deepEqual(paused[0].task, events.of('progress').at(-1)?.task)
+    // 补发先于两个应答到达监听器：晚于任何一个应答的话，那个应答已经让 manager 忘掉了快照
+    assert.equal(order.length, 3)
+    assert.equal(order[0], 'paused with a task')
+    assert.deepEqual([...order.slice(1)].sort(), [
+      'cancel #1 ERR_STORAGE',
+      'cancel #2 ERR_STORAGE',
+    ])
+  })
+
   test('rejects ERR_ALREADY_RUNNING for a task another manager of the page is running', async () => {
     // 架构 B6 / 2.5【修订】：另一个标签页正在运行 → Worker 的锁检查回复 ERR_ALREADY_RUNNING，原样 reject
     const h = createIntegration()

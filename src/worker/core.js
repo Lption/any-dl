@@ -1003,6 +1003,7 @@ export function createCore(deps) {
       release: null,
       handover: false,
       started: false,
+      interruptClaimed: false,
     }
     running.set(id, entry)
     return entry
@@ -1049,19 +1050,24 @@ export function createCore(deps) {
    * 清理一个任务：按需删文件，删记录，发 `cancelled` 事件，回复。两条取消路径共用。
    * 删文件失败不阻塞取消；删记录失败则回复 `ERR_STORAGE`，记录仍在，可以重试。
    *
-   * `interrupted` 为真，表示这次清理跟在一次「运行真的以取消结束」的后面。那种运行自己不发终态事件，
+   * `interrupted` 是这次清理所了结的那次运行，也就是一次「运行真的以取消结束」后面的清理。那种运行自己不发终态事件，
    * 指望这里的 `cancelled`；清理落库失败、`cancelled` 发不出来时补发一个 `paused`（`reason: 'error'`，
    * `error` 就是落库的错误），这次运行才有且只有一个终态事件。任务没在运行、或运行从未开始的时候
-   * 没有需要了结的运行，不补发。
+   * 没有需要了结的运行，不传，也不补发。
+   *
+   * 补发以那次运结名义认领（`claimInterrupt`），一次运行只补发一次：重叠的两条 `cancel` 命令会在同一次运行后面
+   * 各做一次清理，认领不到的那条只回复错误。删记录失败的那一支先回读快照、再认领：认领不到的那条清理因此要等
+   * 自己的回读结束才回复，它的应答必然晚于补发。补发必须先于这些应答——manager 收到 `ERR_STORAGE` 的应答时会把
+   * 任务移出运行集合，补发晚到就没有快照可补 `task`。
    *
    * 补发的事件尽量带快照：删记录失败时快照取自刚读到的记录和它的分片；连记录都没读到，或者分片也读不到时
    * 不带 `task`，由 manager 用它记住的最近一次快照补上。
    *
    * @param {string} id
-   * @param {{ removeFile: boolean, release: (() => void) | null, reply: (result: unknown) => void, interrupted?: boolean }} options
+   * @param {{ removeFile: boolean, release: (() => void) | null, reply: (result: unknown) => void, interrupted?: RunEntry | null }} options
    */
   async function cleanup(id, options) {
-    const { removeFile, release, reply, interrupted = false } = options
+    const { removeFile, release, reply, interrupted = null } = options
     try {
       /** @type {TaskRecord | undefined} */
       let record
@@ -1069,7 +1075,9 @@ export function createCore(deps) {
         record = await store.getTask(id)
       } catch (error) {
         // 连记录都没读到，手里没有快照
-        if (interrupted) postInterrupted(id, null, error)
+        if (interrupted && claimInterrupt(interrupted)) {
+          postInterrupted(id, null, error)
+        }
         throw error
       }
       if (record === undefined) {
@@ -1082,8 +1090,13 @@ export function createCore(deps) {
       try {
         await store.apply({ deleteTaskId: id, deleteChunksOf: id })
       } catch (error) {
+        // 回读之后才认领：认领不到的那条清理要等自己的回读结束才回复，它的应答必然晚于补发。认领要是放在回读之前，
+        // 它会立刻应答，manager 收到 ERR_STORAGE 就把任务移出运行集合，随后不带 task 的补发没有快照可补
         if (interrupted) {
-          postInterrupted(id, await snapshotLeftBehind(id, record), error)
+          const leftBehind = await snapshotLeftBehind(id, record)
+          if (claimInterrupt(interrupted)) {
+            postInterrupted(id, leftBehind, error)
+          }
         }
         throw error
       }
@@ -1092,6 +1105,19 @@ export function createCore(deps) {
     } finally {
       release?.()
     }
+  }
+
+  /**
+   * 认领一次运行清理落库失败时的补发：认领到返回真，之后这次运行的补发归它；已经被认领过返回假。
+   * 同步地查看并置位，两条交错的清理之间不需要别的协调。
+   *
+   * @param {RunEntry} entry
+   * @returns {boolean}
+   */
+  function claimInterrupt(entry) {
+    if (entry.interruptClaimed) return false
+    entry.interruptClaimed = true
+    return true
   }
 
   /**
@@ -1110,7 +1136,8 @@ export function createCore(deps) {
   }
 
   /**
-   * 运行以取消结束之后的清理落库失败：补发这次运行的终态事件。
+   * 运行以取消结束之后的清理落库失败：补发这次运行的终态事件。只由认领到这次运行补发的清理调用（见 `cleanup`），
+   * 先于这次清理的应答发出。
    * 有快照就带上；没有时 manager 用它记住的最近一次快照补上，对外的事件里 `task` 仍然必有。
    *
    * @param {string} id
@@ -1276,7 +1303,8 @@ export function createCore(deps) {
             release: entry.release,
             reply,
             // 只有运行真的以取消结束时，这次运行才还没有终态事件；prepare 阶段就被取消的运行从未开始，不算
-            interrupted: outcome.outcome === 'cancelled' && entry.started,
+            interrupted:
+              outcome.outcome === 'cancelled' && entry.started ? entry : null,
           })
           return
         }

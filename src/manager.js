@@ -8,7 +8,7 @@
  * 与 Worker 之间的约定（方案 3.5）：
  * - 每条命令带 `requestId`，应答经 `tracker` 交回发出它的那个 Promise。超时的请求以 `ERR_TIMEOUT` reject，
  *   之后到达的应答交给 `onLateReply`：以事件为准，只有 `start` 的清理上下文需要处理；
- * - Worker 事件原样转发给使用方，终态事件把任务移出运行集合；
+ * - Worker 事件转发给使用方（只有 Worker 补发的、不带 `task` 的 `paused` 会被补上快照），终态事件把任务移出运行集合；
  * - Worker 的 `error` 事件与 `crash` 通知走同一条路径 `handleCrash`：不重发任何命令，暂停运行中的任务，
  *   终止这个实例，下次调用时重建。
  */

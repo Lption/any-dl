@@ -279,6 +279,7 @@ export {}
  * @property {(() => void) | null} release 任务锁的释放函数，取到锁后赋值，没取到为 `null`
  * @property {boolean} handover 锁已经交给正在等待的 `cancel` 命令
  * @property {boolean} started `run` 已经启动过。`prepare` 阶段就被取消的任务结局虽然记为 `cancelled`，但从来没有运行，不该有终态事件
+ * @property {boolean} interruptClaimed 这次运行清理落库失败时的补发已经被认领。重叠的两条 `cancel` 命令各做一次清理，只有认领到的那条补发
  */
 
 /* -------------------------------- 跨线程消息 -------------------------------- */
@@ -323,7 +324,8 @@ export {}
  */
 
 /**
- * Worker → 主线程的事件。`paused` 带 `reason` 与可选的 `error`，`cancelled` 带 `fileRemoved`。
+ * Worker → 主线程的事件。`paused` 带 `reason` 与可选的 `error`，`cancelled` 带 `fileRemoved`；
+ * 运行以取消结束、清理落库失败时 Worker 补发的 `paused` 可以不带 `task`，由 manager 用运行集合里的快照补上。
  * 每次运行有且只有一个终态事件（`completed`、`paused`、`cancelled`、`error`）。
  *
  * @typedef {object} WorkerEventMessage
@@ -390,7 +392,8 @@ export {}
  */
 
 /**
- * 运行集合的一个条目。Worker 失控或 manager 销毁时，任务以最近一次快照收到 `paused`。
+ * 运行集合的一个条目。Worker 失控或 manager 销毁时，任务以最近一次快照收到 `paused`；
+ * Worker 补发的、不带 `task` 的 `paused` 也用 `lastTask` 补上快照。
  *
  * @typedef {object} RunningEntry
  * @property {TaskInfo} lastTask

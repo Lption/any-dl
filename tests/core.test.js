@@ -499,6 +499,27 @@ function replyPosted(
 }
 
 /**
+ * 某几个请求的应答，与一个任务的全部 `paused` 事件，按 Worker 发出的先后；应答记作 `reply`。
+ * 用来断言补发先于应答：manager 收到 `ERR_STORAGE` 的应答时会把任务移出运行集合，补发晚到就没有快照可补 `task`。
+ *
+ * @param {Harness} h
+ * @param {string} id
+ * @param {number[]} requestIds
+ * @returns {string[]}
+ */
+function postedOrder(h, id, ...requestIds) {
+  return h.posted
+    .filter(
+      (message) =>
+        (message.type === 'reply' &&
+          message.requestId !== null &&
+          requestIds.includes(message.requestId)) ||
+        (message.type === 'paused' && message.id === id),
+    )
+    .map((message) => (message.type === 'reply' ? 'reply' : message.type))
+}
+
+/**
  * 在某条应答发出的那一刻取一份现场。
  *
  * @template T
@@ -2244,6 +2265,166 @@ describe('createCore · a cancel whose cleanup fails in storage', () => {
       ['paused'],
     )
     assert.ok(h.memory.task('A'))
+  })
+})
+
+describe('createCore · two cancels that overlap before the run settles', () => {
+  // 审查第 3 轮 N1（用户裁决，含执行中的更正）：两条 cancel 命令在同一次运行后面各做一次清理，补发以这次运结名义
+  // 认领，只发一次，并且先于两个应答发出
+  it('both cleanups fail to delete the records: the supplementary paused is posted once and both cancels answer ERR_STORAGE', async () => {
+    const h = createHarness()
+    const server = h.serve('a', contentOf(5000), { stallStarts: [0, 1000] })
+    const file = createFakeFile({ content: new Uint8Array(0) })
+    await h.start(
+      task('A', { url: 'a', fileSize: 5000, fileHandle: file.handle }),
+      OPTIONS,
+    )
+    await h.until(() => h.memory.chunkStarts('A').length === 1)
+    const lastProgress = h.events('A', 'progress').at(-1)?.task
+    // 接下来两次 apply 就是两条清理各自删记录的那一次：存储持续失败
+    h.memory.failApplies.add(h.memory.applies.length + 1)
+    h.memory.failApplies.add(h.memory.applies.length + 2)
+
+    // 两条 cancel 在运行落定之前先后到达：两个处理器在运行表里找到的是同一个条目
+    const first = h.send({ type: 'cancel', id: 'A' })
+    const second = h.send({ type: 'cancel', id: 'A' })
+    assert.deepEqual(h.core.getRunningIds(), ['A'])
+
+    const firstError = errorOf(await h.replyTo(first), 'ERR_STORAGE')
+    const secondError = errorOf(await h.replyTo(second), 'ERR_STORAGE')
+    // 两次失败的落库正是那两次删记录，之后存储没有再被写入
+    assert.deepEqual(
+      h.memory.applies
+        .filter((apply) => apply.failed)
+        .map((apply) => apply.changes.deleteTaskId),
+      ['A', 'A'],
+    )
+    // 补发只有一次：带着两次落库错误之一和留在库里的快照，是这次运行唯一的终态事件
+    const paused = h.events('A', 'paused')
+    assert.deepEqual(
+      paused.map((event) => [event.reason, event.error?.code, event.task]),
+      [['error', 'ERR_STORAGE', lastProgress]],
+    )
+    const posted = paused[0]?.error
+    assert.ok(posted)
+    assert.ok(
+      [firstError.message, secondError.message].includes(posted.message),
+    )
+    assert.deepEqual(h.events('A', 'cancelled'), [])
+    assert.deepEqual(
+      terminalsOf(h, 'A').map((event) => event.type),
+      ['paused'],
+    )
+    // 两条清理都没有完成：记录与分片都还在；运行表与锁都空出来了
+    assert.deepEqual(h.memory.chunkStarts('A'), [2000])
+    assert.ok(h.memory.task('A'))
+    assert.deepEqual(h.core.getRunningIds(), [])
+    await microtasks()
+    assert.equal(h.locks.held(lockName('A')), false)
+    // 补发先于两个应答发出：认领不到的那条清理要等自己的回读结束才回复
+    assert.deepEqual(postedOrder(h, 'A', first, second), [
+      'paused',
+      'reply',
+      'reply',
+    ])
+    // 认领只管这一次运行的补发：存储恢复之后再取消一次，照常清理、发 cancelled
+    assert.deepEqual(
+      resultOf(await h.replyTo(h.send({ type: 'cancel', id: 'A' }))),
+      { fileRemoved: false },
+    )
+    assert.deepEqual(
+      h.events('A', 'cancelled').map((event) => event.fileRemoved),
+      [false],
+    )
+    assert.equal(await h.store.getTask('A'), undefined)
+    assert.equal(h.events('A', 'paused').length, 1)
+    for (const request of server.requests) {
+      assert.deepEqual(
+        [request.signal.aborted, request.signal.reason],
+        [true, 'cancel'],
+      )
+    }
+  })
+
+  it('both cleanups fail to read the record: paused is posted once, so no second paused without a task follows', async () => {
+    const h = createHarness()
+    const server = h.serve('a', contentOf(5000), { stallStarts: [0] })
+    const file = createFakeFile({ content: new Uint8Array(0) })
+    await h.start(
+      task('A', { url: 'a', fileSize: 5000, fileHandle: file.handle }),
+      { ...OPTIONS, parallel: 1 },
+    )
+    await h.until(() => server.requests.length === 1)
+    // 从现在起读记录一律失败
+    h.breakStore(
+      'getTask',
+      new DownloadError('ERR_STORAGE', 'Injected failure on getTask'),
+    )
+
+    const first = h.send({ type: 'cancel', id: 'A' })
+    const second = h.send({ type: 'cancel', id: 'A' })
+    assert.deepEqual(h.core.getRunningIds(), ['A'])
+
+    errorOf(await h.replyTo(first), 'ERR_STORAGE')
+    errorOf(await h.replyTo(second), 'ERR_STORAGE')
+
+    // Worker 手里没有快照：这一条不带 task，由 manager 用它记住的快照补上。
+    // 认领不到的那条清理只应答，不再出现第二条不带 task 的 paused
+    assert.deepEqual(
+      h
+        .events('A', 'paused')
+        .map((event) => [event.reason, event.error?.code, 'task' in event]),
+      [['error', 'ERR_STORAGE', false]],
+    )
+    assert.deepEqual(h.events('A', 'cancelled'), [])
+    assert.deepEqual(
+      terminalsOf(h, 'A').map((event) => event.type),
+      ['paused'],
+    )
+    assert.deepEqual(h.core.getRunningIds(), [])
+    await microtasks()
+    assert.equal(h.locks.held(lockName('A')), false)
+    assert.ok(h.memory.task('A'))
+    // 补发先于两个应答发出
+    assert.deepEqual(postedOrder(h, 'A', first, second), [
+      'paused',
+      'reply',
+      'reply',
+    ])
+  })
+
+  // 只记录现状，不断言 cancelled 的个数（用户裁决）：同样的重叠在存储正常时会让这次运行收到两个 cancelled，
+  // 这是方案 3.4.9 的竞争清单没有覆盖的既有缺口，消除它要让后来的 cancel 等先到那条的清理结束，本期不处理。
+  // 这里不是它的期望：缺口修掉之后改这段注释，用例照常通过。
+  it('storage stays healthy: how many cancelled the run gets is recorded here, not asserted', async (t) => {
+    const h = createHarness()
+    h.serve('a', contentOf(5000), { stallStarts: [0, 1000] })
+    const file = createFakeFile({ content: new Uint8Array(0) })
+    await h.start(
+      task('A', { url: 'a', fileSize: 5000, fileHandle: file.handle }),
+      OPTIONS,
+    )
+    await h.until(() => h.memory.chunkStarts('A').length === 1)
+
+    const first = h.send({ type: 'cancel', id: 'A' })
+    const second = h.send({ type: 'cancel', id: 'A' })
+    assert.deepEqual(h.core.getRunningIds(), ['A'])
+
+    assert.deepEqual(resultOf(await h.replyTo(first)), { fileRemoved: false })
+    assert.deepEqual(resultOf(await h.replyTo(second)), {
+      fileRemoved: false,
+    })
+    assert.equal(await h.store.getTask('A'), undefined)
+    assert.deepEqual(h.memory.chunkStarts('A'), [])
+    assert.deepEqual(h.core.getRunningIds(), [])
+    await microtasks()
+    assert.equal(h.locks.held(lockName('A')), false)
+    assert.deepEqual(h.events('A', 'paused'), [])
+
+    const cancelled = h.events('A', 'cancelled')
+    t.diagnostic(
+      `two overlapping cancels while storage is healthy: ${cancelled.length} cancelled event(s) for this run`,
+    )
   })
 })
 
