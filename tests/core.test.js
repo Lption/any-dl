@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { CONSTANTS } from '../src/defaults.js'
+import { DownloadError } from '../src/errors.js'
 import { acceptChunk, createCore, prepare, run } from '../src/worker/core.js'
 import { expectDownloadError } from './helpers/expect.js'
 import { createFakeClock } from './helpers/fake-clock.js'
@@ -2052,6 +2053,197 @@ describe('createCore · cancel', () => {
     ])
     await microtasks()
     assert.equal(h.locks.held(lockName('nobody')), false)
+  })
+})
+
+describe('createCore · a cancel whose cleanup fails in storage', () => {
+  // 审查 R7（用户裁决，做法一）：运行真的以取消结束之后的清理落库失败，Worker 补发 paused
+  it("a running task whose records cannot be deleted: paused(ERR_STORAGE) is the run's only terminal event, and cancel answers ERR_STORAGE", async () => {
+    const h = createHarness()
+    // 前两片停在在途，第三片落库：快照里有已缓冲的分片
+    const server = h.serve('a', contentOf(5000), { stallStarts: [0, 1000] })
+    const file = createFakeFile({ content: new Uint8Array(0) })
+    await h.start(
+      task('A', { url: 'a', fileSize: 5000, fileHandle: file.handle }),
+      OPTIONS,
+    )
+    await h.until(() => h.memory.chunkStarts('A').length === 1)
+    const lastProgress = h.events('A', 'progress').at(-1)?.task
+    // 下一次 apply 就是取消时删记录的那一次
+    h.memory.failApplies.add(h.memory.applies.length + 1)
+
+    const error = errorOf(
+      await h.replyTo(h.send({ type: 'cancel', id: 'A' })),
+      'ERR_STORAGE',
+    )
+
+    // 第一批的三个请求共用这次运行的中止信号：取消之后都显示为已中止（第三片其实已经下完）
+    assert.equal(server.requests.length, 3)
+    for (const request of server.requests) {
+      assert.deepEqual(
+        [request.signal.aborted, request.signal.reason],
+        [true, 'cancel'],
+      )
+    }
+    // paused 是这次运行唯一的终态事件，带着落库的错误；没有 cancelled
+    const paused = h.events('A', 'paused')
+    assert.deepEqual(
+      paused.map((event) => [
+        event.reason,
+        event.error?.code,
+        event.error?.message,
+      ]),
+      [['error', 'ERR_STORAGE', error.message]],
+    )
+    assert.deepEqual(h.events('A', 'cancelled'), [])
+    assert.deepEqual(
+      terminalsOf(h, 'A').map((event) => event.type),
+      ['paused'],
+    )
+    // 快照是清理失败之后还留在库里的那一份，与最后一次 progress 相同
+    assert.ok(lastProgress)
+    assert.deepEqual(paused[0]?.task, lastProgress)
+    assert.deepEqual(progressOf(paused[0]?.task), {
+      fileSize: 5000,
+      mergedSize: 0,
+      bufferedSize: 1000,
+      loaded: 1000,
+    })
+    // 运行表与锁都空出来了
+    assert.deepEqual(h.core.getRunningIds(), [])
+    await microtasks()
+    assert.equal(h.locks.held(lockName('A')), false)
+
+    // 记录与分片都还在：再取消一次就完成，cancelled 是取消操作的通知
+    assert.ok(await h.store.getTask('A'))
+    assert.deepEqual(h.memory.chunkStarts('A'), [2000])
+    assert.deepEqual(
+      resultOf(await h.replyTo(h.send({ type: 'cancel', id: 'A' }))),
+      { fileRemoved: false },
+    )
+    assert.deepEqual(
+      h.events('A', 'cancelled').map((event) => event.fileRemoved),
+      [false],
+    )
+    assert.equal(await h.store.getTask('A'), undefined)
+    assert.deepEqual(h.memory.chunkStarts('A'), [])
+  })
+
+  it('a task that is not running: the failed cleanup answers ERR_STORAGE and posts no event', async () => {
+    const h = createHarness()
+    const file = createFakeFile({ content: contentOf(1000) })
+    await seed(h, {
+      id: 'A',
+      fileSize: 3000,
+      mergedSize: 1000,
+      fileHandle: file.handle,
+    })
+    // 下一次 apply 就是取消时删记录的那一次
+    h.memory.failApplies.add(h.memory.applies.length + 1)
+
+    errorOf(
+      await h.replyTo(h.send({ type: 'cancel', id: 'A', removeFile: true })),
+      'ERR_STORAGE',
+    )
+
+    // 没有运行，就没有需要了结的终态事件：只发出了这一条应答
+    assert.deepEqual(
+      h.posted.map((message) => message.type),
+      ['reply'],
+    )
+    assert.ok(await h.store.getTask('A'))
+    await microtasks()
+    assert.equal(h.locks.held(lockName('A')), false)
+  })
+
+  it('a cancel that arrives during prepare: the run never starts, so the failed cleanup posts nothing', async () => {
+    const h = createHarness()
+    const file = createFakeFile({ content: new Uint8Array(0) })
+    const open = h.holdStore('getTask')
+    const startId = h.send({
+      type: 'start',
+      task: task('A', { url: 'a', fileHandle: file.handle }),
+      defaults: OPTIONS,
+    })
+    const cancelId = h.send({ type: 'cancel', id: 'A' })
+    // prepare 写新记录的那次落库成功，取消时删记录的那一次失败
+    h.memory.failApplies.add(2)
+    open()
+
+    assert.equal((await h.replyTo(startId)).ok, true)
+    errorOf(await h.replyTo(cancelId), 'ERR_STORAGE')
+    // 运行从未开始：没有请求，也没有任何事件
+    assert.deepEqual(h.events('A'), [])
+    assert.ok(await h.store.getTask('A'))
+    assert.deepEqual(h.core.getRunningIds(), [])
+    await microtasks()
+    assert.equal(h.locks.held(lockName('A')), false)
+  })
+
+  it('a running task whose record cannot be read back: paused is posted without a task, for the manager to fill in', async () => {
+    const h = createHarness()
+    const server = h.serve('a', contentOf(5000), { stallStarts: [0] })
+    const file = createFakeFile({ content: new Uint8Array(0) })
+    await h.start(
+      task('A', { url: 'a', fileSize: 5000, fileHandle: file.handle }),
+      { ...OPTIONS, parallel: 1 },
+    )
+    await h.until(() => server.requests.length === 1)
+    // 从现在起读记录一律失败
+    h.breakStore(
+      'getTask',
+      new DownloadError('ERR_STORAGE', 'Injected failure on getTask'),
+    )
+
+    errorOf(await h.replyTo(h.send({ type: 'cancel', id: 'A' })), 'ERR_STORAGE')
+
+    // Worker 手里没有快照：事件不带 task。它仍然是这次运行唯一的终态事件
+    assert.deepEqual(
+      h
+        .events('A', 'paused')
+        .map((event) => [event.reason, event.error?.code, 'task' in event]),
+      [['error', 'ERR_STORAGE', false]],
+    )
+    assert.deepEqual(h.events('A', 'cancelled'), [])
+    assert.deepEqual(
+      terminalsOf(h, 'A').map((event) => event.type),
+      ['paused'],
+    )
+    assert.deepEqual(h.core.getRunningIds(), [])
+    await microtasks()
+    assert.equal(h.locks.held(lockName('A')), false)
+    // 记录没有被动过，只是读不回来
+    assert.ok(h.memory.task('A'))
+  })
+
+  it('a running task whose records cannot be deleted and whose chunks cannot be read back: paused is posted without a task', async () => {
+    const h = createHarness()
+    h.serve('a', contentOf(5000), { stallStarts: [0, 1000] })
+    const file = createFakeFile({ content: new Uint8Array(0) })
+    await h.start(
+      task('A', { url: 'a', fileSize: 5000, fileHandle: file.handle }),
+      OPTIONS,
+    )
+    await h.until(() => h.memory.chunkStarts('A').length === 1)
+    h.memory.failApplies.add(h.memory.applies.length + 1)
+    h.breakStore(
+      'getChunks',
+      new DownloadError('ERR_STORAGE', 'Injected failure on getChunks'),
+    )
+
+    errorOf(await h.replyTo(h.send({ type: 'cancel', id: 'A' })), 'ERR_STORAGE')
+
+    assert.deepEqual(
+      h
+        .events('A', 'paused')
+        .map((event) => [event.reason, event.error?.code, 'task' in event]),
+      [['error', 'ERR_STORAGE', false]],
+    )
+    assert.deepEqual(
+      terminalsOf(h, 'A').map((event) => event.type),
+      ['paused'],
+    )
+    assert.ok(h.memory.task('A'))
   })
 })
 

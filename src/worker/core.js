@@ -664,7 +664,8 @@ async function classify(error, record, ctx, state) {
 
 /**
  * 按结局发出这次运行唯一的终态事件，并返回写进 `done` 的值。
- * `cancelled` 不在这里发事件：清理由 `cancel` 命令做，`cancelled` 事件也由它发。
+ * `cancelled` 不在这里发事件：清理由 `cancel` 命令做，这次运行的终态事件（`cancelled`；清理落库失败时是
+ * 补发的 `paused`）也由它发。
  *
  * @param {Ending} ending
  * @param {(type: string, extra: Record<string, unknown>) => void} emit
@@ -1001,6 +1002,7 @@ export function createCore(deps) {
       settle,
       release: null,
       handover: false,
+      started: false,
     }
     running.set(id, entry)
     return entry
@@ -1046,14 +1048,30 @@ export function createCore(deps) {
   /**
    * 清理一个任务：按需删文件，删记录，发 `cancelled` 事件，回复。两条取消路径共用。
    * 删文件失败不阻塞取消；删记录失败则回复 `ERR_STORAGE`，记录仍在，可以重试。
+   *
+   * `interrupted` 为真，表示这次清理跟在一次「运行真的以取消结束」的后面。那种运行自己不发终态事件，
+   * 指望这里的 `cancelled`；清理落库失败、`cancelled` 发不出来时补发一个 `paused`（`reason: 'error'`，
+   * `error` 就是落库的错误），这次运行才有且只有一个终态事件。任务没在运行、或运行从未开始的时候
+   * 没有需要了结的运行，不补发。
+   *
+   * 补发的事件尽量带快照：删记录失败时快照取自刚读到的记录和它的分片；连记录都没读到，或者分片也读不到时
+   * 不带 `task`，由 manager 用它记住的最近一次快照补上。
+   *
+   * @param {string} id
+   * @param {{ removeFile: boolean, release: (() => void) | null, reply: (result: unknown) => void, interrupted?: boolean }} options
    */
-  async function cleanup(
-    /** @type {string} */ id,
-    /** @type {{ removeFile: boolean, release: (() => void) | null, reply: (result: unknown) => void }} */ options,
-  ) {
-    const { removeFile, release, reply } = options
+  async function cleanup(id, options) {
+    const { removeFile, release, reply, interrupted = false } = options
     try {
-      const record = await store.getTask(id)
+      /** @type {TaskRecord | undefined} */
+      let record
+      try {
+        record = await store.getTask(id)
+      } catch (error) {
+        // 连记录都没读到，手里没有快照
+        if (interrupted) postInterrupted(id, null, error)
+        throw error
+      }
       if (record === undefined) {
         reply({ fileRemoved: false })
         return
@@ -1061,12 +1079,52 @@ export function createCore(deps) {
       const fileRemoved = removeFile
         ? await removeTargetFile(record.fileHandle)
         : false
-      await store.apply({ deleteTaskId: id, deleteChunksOf: id })
+      try {
+        await store.apply({ deleteTaskId: id, deleteChunksOf: id })
+      } catch (error) {
+        if (interrupted) {
+          postInterrupted(id, await snapshotLeftBehind(id, record), error)
+        }
+        throw error
+      }
       post({ type: 'cancelled', id, fileRemoved })
       reply({ fileRemoved })
     } finally {
       release?.()
     }
+  }
+
+  /**
+   * 清理失败之后还留在库里的那一份，组装成快照；分片也读不到时没有快照。
+   *
+   * @param {string} id
+   * @param {TaskRecord} record 刚刚读到的记录
+   * @returns {Promise<TaskInfo | null>}
+   */
+  async function snapshotLeftBehind(id, record) {
+    try {
+      return toTaskInfo({ ...record, chunks: await store.getChunks(id) })
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * 运行以取消结束之后的清理落库失败：补发这次运行的终态事件。
+   * 有快照就带上；没有时 manager 用它记住的最近一次快照补上，对外的事件里 `task` 仍然必有。
+   *
+   * @param {string} id
+   * @param {TaskInfo | null} task
+   * @param {unknown} cause 清理时的落库错误
+   */
+  function postInterrupted(id, task, cause) {
+    post({
+      type: 'paused',
+      id,
+      ...(task ? { task } : {}),
+      reason: 'error',
+      error: serializeError(toDownloadError(cause, 'ERR_STORAGE')),
+    })
   }
 
   /** @type {Record<import('../types.js').CommandType, (x: Exchange) => Promise<void>>} */
@@ -1137,6 +1195,8 @@ export function createCore(deps) {
           /** @type {Record<string, unknown>} */ extra = {},
         ) => post({ type, id, ...extra }),
       })
+      // run 从这里起算启动过：之后以 cancelled 结束时，清理落库失败要补发终态事件
+      entry.started = true
       run(record, ctx, signal).then(
         (result) => finish(entry, result),
         (/** @type {unknown} */ error) => {
@@ -1211,7 +1271,13 @@ export function createCore(deps) {
           )
         }
         if (outcome.outcome !== 'not-started' || entry.release !== null) {
-          await cleanup(id, { removeFile, release: entry.release, reply })
+          await cleanup(id, {
+            removeFile,
+            release: entry.release,
+            reply,
+            // 只有运行真的以取消结束时，这次运行才还没有终态事件；prepare 阶段就被取消的运行从未开始，不算
+            interrupted: outcome.outcome === 'cancelled' && entry.started,
+          })
           return
         }
         // start 没拿到锁，运行从未开始：走下面的未运行路径

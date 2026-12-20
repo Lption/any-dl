@@ -449,6 +449,62 @@ describe('event forwarding', () => {
     assert.equal('task' in seen[5][1], false)
   })
 
+  test('fills in the task of a paused event that carries none with the snapshot it remembers', async () => {
+    // 审查 R7 的细节 2：运行以取消结束、清理连记录都没读到时，Worker 补发的 paused 不带 task；
+    // 对使用方 task 仍然必有，取 manager 记住的最近一次快照（与 destroy()、handleCrash() 同一个做法）
+    const h = createHarness()
+    const { of } = collect(h.manager)
+    // 一次 progress 都没收到过：用启动时应答里的那一份
+    await running(h)
+    const atStart = { ...TASK, id: 'task-1', fileName: 'demo.bin' }
+    h.worker().event('paused', {
+      id: 'task-1',
+      reason: 'error',
+      error: { code: 'ERR_STORAGE', message: 'cleanup failed' },
+    })
+    await h.clock.flush()
+    assert.deepEqual(
+      of('paused').map((payload) => [
+        payload.id,
+        payload.task,
+        payload.reason,
+        payload.error instanceof DownloadError,
+        payload.error?.code,
+      ]),
+      [['task-1', atStart, 'error', true, 'ERR_STORAGE']],
+    )
+
+    // 收到过 progress：用最近的那一份。终态事件照旧把任务移出运行集合，所以同一 id 能再次启动
+    await running(h)
+    const latest = { ...TASK, mergedSize: 5, bufferedSize: 5, loaded: 5 }
+    h.worker().event('progress', { id: 'task-1', task: latest })
+    h.worker().event('paused', {
+      id: 'task-1',
+      reason: 'error',
+      error: { code: 'ERR_STORAGE', message: 'cleanup failed' },
+    })
+    await h.clock.flush()
+    assert.equal(of('progress').length, 1)
+    assert.deepEqual(
+      of('paused')
+        .slice(1)
+        .map((payload) => [payload.id, payload.task]),
+      [['task-1', latest]],
+    )
+    await running(h)
+    assert.equal(startMessages(h).length, 3)
+
+    // 带 task 的 paused 不受影响，Worker 给什么就转发什么
+    h.worker().event('paused', { id: 'task-1', task: TASK, reason: 'user' })
+    await h.clock.flush()
+    assert.deepEqual(of('paused')[2], {
+      id: 'task-1',
+      task: TASK,
+      reason: 'user',
+    })
+    assert.equal(of('paused').length, 3)
+  })
+
   test('forwards an error event that carries a snapshot', async () => {
     const h = createHarness()
     const { of } = collect(h.manager)
@@ -3002,12 +3058,15 @@ function content30() {
  * 每个 manager 的 `createWorker` 给它一个 `createInProcessWorker`，也就是一个真实的 core；
  * 它们共用同一个 store 与同一组锁，是「同一个页面里的几个 manager」的等价物。
  *
- * @param {{ locks?: boolean }} [options] `locks` 为假时 core 没有 Web Locks
+ * @param {{ locks?: boolean, wrapStore?: (store: import('../src/types.js').Store) => import('../src/types.js').Store }} [options]
+ *   `locks` 为假时 core 没有 Web Locks。`wrapStore` 给了时，交给 core 的是它包过一层的 store，用来按条件弄坏某个方法；
+ *   `memory` 仍是原来那一个，断言照旧读它
  */
 function createIntegration(options = {}) {
   const withLocks = options.locks ?? true
   const clock = createFakeClock()
   const memory = createMemoryStore()
+  const store = options.wrapStore?.(memory.store) ?? memory.store
   const fakeLocks = createFakeLocks()
   /** @type {FakeWorker[]} 每个 manager 建出的进程内 Worker，按创建顺序 */
   const workers = []
@@ -3020,7 +3079,7 @@ function createIntegration(options = {}) {
     createDownloadManager({
       createWorker: () => {
         const worker = createInProcessWorker({
-          store: memory.store,
+          store,
           locks: withLocks
             ? /** @type {LockManager} */ (/** @type {any} */ (fakeLocks.locks))
             : null,
@@ -3372,7 +3431,8 @@ describe('manager × real core, in process', () => {
 
   test('forgets a task whose cancel failed in cleanup, so nothing lingers as running', async () => {
     // 审查 R2 的联调：运行中的任务取消时，Worker 的清理落库失败 → 应答 ERR_STORAGE、不发 cancelled。
-    // manager 仍要把 id 移出运行集合，否则同一 id 的 start() 被挡住、destroy() 发出不属实的 paused
+    // manager 仍要把 id 移出运行集合，否则同一 id 的 start() 被挡住、destroy() 发出不属实的 paused。
+    // 审查 R7（用户裁决，做法一）：Worker 补发的 paused 是这次运行唯一的终态事件
     const h = createIntegration()
     const content = contentOf(2 * CHUNK)
     // 第一片一直停在在途，第二片正常下完
@@ -3390,9 +3450,20 @@ describe('manager × real core, in process', () => {
 
     const error = await cancelWhileCleanupFails(h, manager)
     assert.match(error.message, /Injected failure on apply/)
-    // Worker 没有发 cancelled；记录与分片都还在
+    // Worker 没有发 cancelled；补发的 paused 带着落库的错误，是这次运行唯一的终态事件
     assert.deepEqual(events.of('cancelled'), [])
-    assert.deepEqual(terminalsOf(events), [])
+    assert.deepEqual(terminalsOf(events), [['paused', 'task-1']])
+    const paused = events.of('paused')[0]
+    assert.ok(paused)
+    assert.equal(paused.reason, 'error')
+    assert.ok(paused.error instanceof DownloadError)
+    assert.equal(paused.error.code, 'ERR_STORAGE')
+    // 快照是清理失败之后还留在库里的那一份；记录与分片都还在
+    assert.deepEqual(
+      [paused.task.mergedSize, paused.task.bufferedSize, paused.task.loaded],
+      [0, CHUNK, CHUNK],
+    )
+    assert.deepEqual(paused.task, events.of('progress').at(-1)?.task)
     assert.notEqual(h.memory.task('task-1'), undefined)
     assert.deepEqual(h.memory.chunkStarts('task-1'), [CHUNK])
 
@@ -3408,12 +3479,15 @@ describe('manager × real core, in process', () => {
     // 续传只请求缺口那一片，它仍停在在途
     await until(h.clock, () => server.requests.length === 3)
 
-    // 再失败一次，然后 destroy()：运行集合里没有它，不发 paused
+    // 再失败一次，然后 destroy()：第二次运行同样以补发的 paused 结束，每次运行恰好一个终态事件；
+    // 运行集合里没有它，destroy() 不再为它发 paused
     await cancelWhileCleanupFails(h, manager)
     manager.destroy()
     await h.clock.flush()
-    assert.deepEqual(events.of('paused'), [])
-    assert.deepEqual(terminalsOf(events), [])
+    assert.deepEqual(terminalsOf(events), [
+      ['paused', 'task-1'],
+      ['paused', 'task-1'],
+    ])
 
     // 记录还在：再取消一次就能完成。这里换一个 manager，它读的是同一条记录
     const next = h.createManager()
@@ -3426,6 +3500,73 @@ describe('manager × real core, in process', () => {
     ])
     assert.deepEqual(await next.listTasks(), [])
     assert.equal(await h.memory.store.getTask('task-1'), undefined)
+  })
+
+  test('fills in the task of the pause the worker posts after a failed cleanup with the snapshot it remembers', async () => {
+    // 审查 R7 的细节 2：连记录都没读到时，Worker 补发的 paused 不带 task；manager 用最近一次快照补上
+    /** 读记录是否失败 */
+    let failReads = false
+    const h = createIntegration({
+      wrapStore: (store) => ({
+        ...store,
+        // manager 的 cancel() 在发命令之前自己先读一次记录：那一次在 cancel 命令发出之前，不受影响
+        getTask: (/** @type {string} */ id) =>
+          failReads &&
+          h.workers.some((worker) => worker.sentOf('cancel').length > 0)
+            ? Promise.reject(
+                new DownloadError('ERR_STORAGE', 'Injected failure on getTask'),
+              )
+            : store.getTask(id),
+      }),
+    })
+    const content = contentOf(2 * CHUNK)
+    const { server } = h.serve(content, { stallStarts: [0] })
+    const file = createFakeFile({ exists: false })
+    const manager = h.createManager()
+    const events = collect(manager)
+    const task = newTask(file, {
+      fileSize: content.byteLength,
+      chunkSize: CHUNK,
+    })
+    await manager.start(task)
+    await until(h.clock, () => h.memory.chunkStarts('task-1').length === 1)
+    failReads = true
+
+    const error = await driveToError(
+      h.clock,
+      manager.cancel('task-1', { removeFile: false }),
+      'ERR_STORAGE',
+    )
+    assert.match(error.message, /Injected failure on getTask/)
+    failReads = false
+
+    // 这次运行唯一的终态事件是补发的 paused；task 是 manager 记住的最近一次快照
+    assert.deepEqual(terminalsOf(events), [['paused', 'task-1']])
+    const paused = events.of('paused')[0]
+    assert.ok(paused)
+    assert.equal(paused.reason, 'error')
+    assert.equal(paused.error?.code, 'ERR_STORAGE')
+    assert.deepEqual(paused.task, events.of('progress').at(-1)?.task)
+    assert.deepEqual(
+      [paused.task.mergedSize, paused.task.bufferedSize, paused.task.loaded],
+      [0, CHUNK, CHUNK],
+    )
+
+    // 记录还在，只是刚才读不回来：读取恢复之后，再取消一次就能完成
+    assert.notEqual(h.memory.task('task-1'), undefined)
+    assert.deepEqual(await driveToValue(h.clock, manager.cancel('task-1')), {
+      fileRemoved: true,
+    })
+    assert.deepEqual(events.of('cancelled'), [
+      { id: 'task-1', fileRemoved: true },
+    ])
+    // 第二条 cancelled 是取消操作的通知，不是哪次运行的终态事件
+    assert.deepEqual(terminalsOf(events), [
+      ['paused', 'task-1'],
+      ['cancelled', 'task-1'],
+    ])
+    assert.deepEqual(await manager.listTasks(), [])
+    assert.equal(server.requests.length, 2)
   })
 
   test('rejects ERR_ALREADY_RUNNING for a task another manager of the page is running', async () => {

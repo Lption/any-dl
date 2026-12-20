@@ -541,6 +541,10 @@ export function createDownloadManager(options) {
    * 转发 Worker 事件：载荷与 Worker 事件一致（去掉 `type`），错误对象还原成 `DownloadError`。
    * 终态事件把任务移出运行集合——先移出再通知，监听里同步重启同一任务不会被运行集合挡住。
    *
+   * 只有一种事件会被改写：运行中的任务被取消、清理又落库失败时 Worker 补发的 `paused`。连记录都没读到的话
+   * 它不带快照，这里用记住的最近一次快照补上 `task`，与 `destroy()`、`handleCrash()` 是同一个做法；
+   * 对使用方 `paused` 里的 `task` 仍然必有。
+   *
    * @param {WorkerEventMessage} message
    */
   function forwardEvent(message) {
@@ -554,6 +558,11 @@ export function createDownloadManager(options) {
     }
     if (type === 'progress' && isObject(payload.task)) {
       remember(id, /** @type {TaskInfo} */ (payload.task))
+    }
+    // 要赶在移出运行集合之前取：快照记在运行集合的条目上
+    if (type === 'paused' && !isObject(payload.task)) {
+      const lastTask = running.get(id)?.lastTask
+      if (lastTask) payload.task = lastTask
     }
     if (TERMINAL_EVENTS.includes(type)) forget(id)
     emit(type, payload)
@@ -1071,7 +1080,9 @@ export function createDownloadManager(options) {
    * 已经结束、终态事件还在路上：先移出，不留幽灵条目（事件到达时再做一次移出，是空操作）。
    *
    * Worker 以 `ERR_STORAGE` 应答时同样移出。这个应答只可能出自 Worker 的清理（读记录或删记录落库失败），
-   * 而清理只在那次运行结束之后才做，Worker 这时不发 `cancelled`。不移出的话，这个 id 会被当成一直在运行：
+   * 而清理只在那次运行结束之后才做，Worker 这时不发 `cancelled`；运行真的以取消结束时，Worker 先补发一个
+   * `paused`（`reason: 'error'`，`ERR_STORAGE`）作为这次运行的终态事件，再应答（见 `forwardEvent`）。
+   * 不移出的话，这个 id 会被当成一直在运行：
    * `start()`、`resume()` 得到不实的 `ERR_ALREADY_RUNNING`，`destroy()` 与崩溃处理还会为它发一条并不属实的
    * `paused`。记录还在，再调一次 `cancel()` 可以完成。
    *

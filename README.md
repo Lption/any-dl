@@ -256,7 +256,7 @@ npm run example
 | `started`     | `{ id, task, resumed, reset }` | 任务被接受并开始运行。`resumed` 为 `true` 表示接着已有记录续传，`reset` 为 `true` 表示续传时发现文件大小变了、进度已重置                                                                                                         |
 | `progress`    | `{ id, task }`                 | 开始时、每片落库后、每次合并之后各发一次，进度归零的那次合并也算                                                                                                                                                                 |
 | `completed`   | `{ id, task }`                 | 终态。文件写完，任务记录随之删除                                                                                                                                                                                                 |
-| `paused`      | `{ id, task, reason, error? }` | 终态。`reason` 是 `'user'`（`pause()` 或 `destroy()`）或 `'error'`（带 `error`）                                                                                                                                                 |
+| `paused`      | `{ id, task, reason, error? }` | 终态。`reason` 是 `'user'`（`pause()` 或 `destroy()`）或 `'error'`（带 `error`；运行中的任务被取消而清理落库失败时也是它，见「限制」的「取消与存储故障」）                                                                       |
 | `cancelled`   | `{ id, fileRemoved }`          | 终态。记录已删除；`fileRemoved` 说明目标文件是否真的删掉了                                                                                                                                                                       |
 | `error`       | `{ id, task?, error }`         | 终态。不改服务器或参数、`resume()` 也不会成功的错误；记录保留                                                                                                                                                                    |
 | `workererror` | `{ error }`                    | 不是任务的终态事件：Worker 脚本加载失败、发生未捕获的异常，或者收到了它理解不了、无法反序列化的消息。此时在途的请求以 `ERR_WORKER` reject，运行中的任务收到 `paused`（`reason: 'error'`，`ERR_WORKER`），Worker 在下次调用时重建 |
@@ -331,7 +331,7 @@ npm run example
 
 **取消与存储故障**
 
-- 取消时删除记录的那一步遇到 IndexedDB 故障，`cancel()` reject `ERR_STORAGE`，记录还在，再调一次 `cancel()` 可以完成。
+- 取消时删除记录的那一步遇到 IndexedDB 故障，`cancel()` reject `ERR_STORAGE`，任务以 `paused`（`ERR_STORAGE`）结束，记录还在，再调一次 `cancel()` 可以完成。
 
 ### `.crswap` 与复制代价的实测
 

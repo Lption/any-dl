@@ -278,6 +278,7 @@ export {}
  * @property {(outcome: RunOutcome) => void} settle
  * @property {(() => void) | null} release 任务锁的释放函数，取到锁后赋值，没取到为 `null`
  * @property {boolean} handover 锁已经交给正在等待的 `cancel` 命令
+ * @property {boolean} started `run` 已经启动过。`prepare` 阶段就被取消的任务结局虽然记为 `cancelled`，但从来没有运行，不该有终态事件
  */
 
 /* -------------------------------- 跨线程消息 -------------------------------- */
