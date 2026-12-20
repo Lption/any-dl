@@ -62,7 +62,7 @@ export {}
  * `createDownloadManager()` 的选项。
  *
  * @typedef {object} ManagerOptions
- * @property {() => Worker} createWorker 必填，返回一个模块 Worker
+ * @property {() => Worker} createWorker 必填，返回运行库 Worker 入口的 Worker，模块 Worker 或经典 Worker 都可以
  * @property {() => Promise<FileSystemDirectoryHandle>} [pickDirectory] 替换默认的目录选择器
  * @property {'directory' | 'save-file'} [pickerMode] 新建任务的默认保存方式，默认 `'directory'`
  * @property {RunOptionDefaults} [defaults] 运行参数的默认值，只影响之后新建的任务
