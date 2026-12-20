@@ -17,7 +17,8 @@ jobs:
     # 测试没有内置超时，挂住时不要跑满默认的 6 小时
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      # 仓库是 SHA-256 对象格式，checkout v5 不支持（v6 起才按远端的格式初始化）
+      - uses: actions/checkout@v6
       - uses: actions/setup-node@v5
         with:
           node-version: 22
