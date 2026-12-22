@@ -13,6 +13,12 @@ import { TERMINAL_EVENTS, WORKER_EVENTS } from '../src/protocol.js'
 const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8')
 
 /**
+ * 包的旧名字。这里拼出来而不写全：仓库里凡写全旧名字的地方都要在改名提交里改净，
+ * 测试文件自己也不该是命中之一（`git grep` 核对时排除的只有 `CHANGELOG.md` 与 `graphify-out/`）。
+ */
+const OLD_NAME = ['large', 'file', 'download', 'in', 'web'].join('-')
+
+/**
  * README 里一节的内容：从 `heading` 这一行标题到下一个二级标题
  *
  * @param {string} heading
@@ -58,9 +64,26 @@ describe('README.md', () => {
   })
 
   it('shows both ways of providing the worker through a bundler', () => {
+    assert.ok(readme.includes("from 'any-dl/worker?worker'"))
+    assert.ok(readme.includes("import 'any-dl/worker'\n"))
+  })
+
+  it('is named any-dl throughout: the title, the install address, the import styles', () => {
+    // 改名提交：标题、安装命令、`git clone` 与 `cd`、正文与示例里的包名与子路径都换成了新名字。
+    // 升级须知到文档那一步才写；那时它要带着旧包名与旧库名的字面各出现一次，这一条届时再放宽
+    assert.equal(/^# (.*)$/m.exec(readme)?.[1], 'any-dl')
     assert.ok(
-      readme.includes("from 'large-file-download-in-web/worker?worker'"),
+      readme.includes('npm install git+https://github.com/Lption/any-dl.git'),
     )
-    assert.ok(readme.includes("import 'large-file-download-in-web/worker'\n"))
+    assert.ok(
+      readme.includes('npm install git+ssh://git@github.com:Lption/any-dl.git'),
+    )
+    assert.ok(readme.includes('git clone https://github.com/Lption/any-dl.git'))
+    assert.ok(readme.includes('\ncd any-dl\n'))
+    assert.ok(readme.includes("from 'any-dl'\n"))
+    // 「工作方式」里的库名跟着包名改
+    assert.ok(readme.includes('库名 `any-dl`'))
+    // 全文没有旧包名（英文简介里的描述不是名字，本来也不含它）
+    assert.equal(readme.includes(OLD_NAME), false)
   })
 })

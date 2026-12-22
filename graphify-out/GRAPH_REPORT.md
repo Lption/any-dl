@@ -1,17 +1,17 @@
 # Graph Report - large-file-download-in-web  (2026-12-22)
 
 ## Corpus Check
-- 48 files · ~96,723 words
+- 48 files · ~97,003 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 4 file(s) not represented in the graph (top: (none) 4)
 
 ## Summary
-- 655 nodes · 1522 edges · 28 communities (26 shown, 2 thin omitted)
+- 657 nodes · 1524 edges · 27 communities (26 shown, 1 thin omitted)
 - Extraction: 97% EXTRACTED · 3% INFERRED · 0% AMBIGUOUS · INFERRED: 42 edges (avg confidence: 0.85)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `6e9a683b`
+- Built from commit: `7c0bcd40`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -25,8 +25,8 @@
 - vanilla/main.js
 - core.test.js
 - ci.yml
-- ref_node_assert
-- chunk.test.js
+- check-worker-bundle.mjs
+- chunk.js
 - compilerOptions
 - devDependencies
 - check-browser.mjs
@@ -40,9 +40,8 @@
 - exports
 - prettier
 - repository
-- memory-store.js
+- createFakeClock
 - createFakeFile
-- FakeWorker
 - expect.js
 
 ## God Nodes (most connected - your core abstractions)
@@ -64,43 +63,43 @@
   tests/example-server.test.js → examples/vanilla/demo-content.mjs
 - `boot()` --calls--> `createDownloadManager()`  [EXTRACTED]
   examples/vanilla/main.js → src/manager.js
-- `boot()` --calls--> `isSupported()`  [EXTRACTED]
-  examples/vanilla/main.js → src/manager.js
 - `main()` --calls--> `createDemoServer()`  [EXTRACTED]
   scripts/check-browser.mjs → examples/vanilla/server.mjs
+- `createHarness()` --calls--> `createDownloadManager()`  [EXTRACTED]
+  tests/manager.test.js → src/manager.js
 
 ## Import Cycles
 - None detected.
 
-## Communities (28 total, 2 thin omitted)
+## Communities (27 total, 1 thin omitted)
 
 ### Community 0 - "DownloadError"
-Cohesion: 0.07
-Nodes (73): resolveRunOptions(), show(), createEmitter(), ERROR_CODES, isDownloadError(), toDownloadError(), createDownloadManager(), assertAlive() (+65 more)
+Cohesion: 0.08
+Nodes (70): CONSTANTS, DEFAULTS, resolveRunOptions(), show(), createEmitter(), DownloadError, ERROR_CODES, isDownloadError() (+62 more)
 
 ### Community 1 - "example-server.test.js"
-Cohesion: 0.11
-Nodes (33): assertRange(), blockRandom(), contentPieces(), contentSlice(), DEMO_FILES, demoFileNamed(), fillBlock(), fillRange() (+25 more)
+Cohesion: 0.07
+Nodes (43): assertRange(), BLOCK_SIZE, blockRandom(), contentPieces(), contentSlice(), DEMO_FILES, demoFileNamed(), fillBlock() (+35 more)
 
 ### Community 2 - "worker-entry.test.js"
 Cohesion: 0.06
-Nodes (36): bootstrap(), install(), createStore(), describe(), openDatabase(), SCOPE, storageError(), transact() (+28 more)
+Nodes (31): bootstrap(), install(), createStore(), describe(), openDatabase(), SCOPE, storageError(), transact() (+23 more)
 
 ### Community 3 - "manager.test.js"
-Cohesion: 0.10
-Nodes (14): track(), createFakePickers(), createFakeWorkerPool(), createHarness(), directoryTask(), EVENTS, newDirectory(), newFile() (+6 more)
+Cohesion: 0.09
+Nodes (14): track(), createFakePickers(), createHarness(), createIntegration(), directoryTask(), EVENTS, fullEnv(), newFile() (+6 more)
 
 ### Community 4 - "core.js"
-Cohesion: 0.09
-Nodes (38): acceptChunk(), acquireTaskLock(), announce(), BATCH_ABORTING, bufferedSize(), classify(), commitQueue, complete() (+30 more)
+Cohesion: 0.08
+Nodes (32): serializeError(), acceptChunk(), acquireTaskLock(), announce(), BATCH_ABORTING, bufferedSize(), classify(), commitQueue (+24 more)
 
 ### Community 5 - "merge.test.js"
-Cohesion: 0.16
-Nodes (8): partial(), chunk(), piece(), contentOf(), content30(), piece(), setup(), WRITE_SEQUENCE
+Cohesion: 0.07
+Nodes (28): commit(), fileError(), flush(), nameOf(), sizeOnDisk(), coalesce(), contiguousPrefix(), pendingRanges() (+20 more)
 
 ### Community 6 - "vanilla/main.js"
-Cohesion: 0.09
-Nodes (39): BLOCK_SIZE, applyEvent(), AUTH_HEADERS, boot(), askCancel(), cancelTask(), download(), ensureRow() (+31 more)
+Cohesion: 0.16
+Nodes (30): applyEvent(), AUTH_HEADERS, boot(), askCancel(), cancelTask(), download(), ensureRow(), launch() (+22 more)
 
 ### Community 7 - "core.test.js"
 Cohesion: 0.08
@@ -110,13 +109,13 @@ Nodes (5): BUDGET, newRecord(), REPO, seed(), TERMINAL
 Cohesion: 0.11
 Nodes (17): runs-on, steps, timeout-minutes, jobs, check, name, on, pull_request (+9 more)
 
-### Community 9 - "ref_node_assert"
-Cohesion: 0.08
-Nodes (21): CheckError, checkWorkerBundle(), fakeIndexedDbUrl(), listFiles(), main(), probeWorkerChunk(), toDistPath(), WORKER_MARKERS (+13 more)
-
-### Community 10 - "chunk.test.js"
+### Community 9 - "check-worker-bundle.mjs"
 Cohesion: 0.20
-Nodes (18): CONSTANTS, DownloadError, ignore(), MESSAGES, discard(), dispatch(), downloadChunk(), isRetryable() (+10 more)
+Nodes (8): CheckError, checkWorkerBundle(), fakeIndexedDbUrl(), listFiles(), main(), probeWorkerChunk(), toDistPath(), WORKER_MARKERS
+
+### Community 10 - "chunk.js"
+Cohesion: 0.19
+Nodes (18): ignore(), discard(), dispatch(), downloadChunk(), isRetryable(), isRetryableStatus(), parseContentRange(), readBodyLimited() (+10 more)
 
 ### Community 11 - "compilerOptions"
 Cohesion: 0.13
@@ -135,8 +134,8 @@ Cohesion: 0.17
 Nodes (11): author, description, engines, node, files, license, main, name (+3 more)
 
 ### Community 15 - "fake-fetch.js"
-Cohesion: 0.29
-Nodes (10): concat(), createFakeServer(), createScriptedFetch(), cut(), encoder, hang(), RFC-9110, record() (+2 more)
+Cohesion: 0.21
+Nodes (13): partial(), chunk(), piece(), concat(), contentOf(), createFakeServer(), createScriptedFetch(), cut() (+5 more)
 
 ### Community 16 - "scripts"
 Cohesion: 0.20
@@ -166,37 +165,37 @@ Nodes (3): prettier, semi, singleQuote
 Cohesion: 0.67
 Nodes (3): repository, type, url
 
-### Community 24 - "memory-store.js"
-Cohesion: 0.20
-Nodes (5): createHarness(), CHUNK_FIELDS, createMemoryStore(), createIntegration(), fullEnv()
+### Community 24 - "createFakeClock"
+Cohesion: 0.22
+Nodes (8): createHarness(), createFakeClock(), advance(), nextDue(), schedule(), setTimer(), sleep(), flush()
 
 ### Community 25 - "createFakeFile"
-Cohesion: 0.26
-Nodes (7): addAccess(), createControl(), createFakeDirectory(), add(), createFakeFile(), toBytes(), existingFile()
+Cohesion: 0.23
+Nodes (8): addAccess(), createControl(), createFakeDirectory(), add(), createFakeFile(), toBytes(), existingFile(), newDirectory()
 
 ### Community 27 - "expect.js"
-Cohesion: 0.32
-Nodes (7): catchDownloadError(), drive(), driveToError(), driveToValue(), expectDownloadError(), probeResponse(), cancelWhileCleanupFails()
+Cohesion: 0.21
+Nodes (10): optionsFor(), serve(), setup(), catchDownloadError(), drive(), driveToError(), driveToValue(), expectDownloadError() (+2 more)
 
 ## Knowledge Gaps
 - **3 isolated node(s):** `RFC-9110`, `RFC-9110`, `RFC-9110`
-  These have ≤1 connection - possible missing edges. (Counts symbols only; 210 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **2 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+  These have ≤1 connection - possible missing edges. (Counts symbols only; 212 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **1 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `DownloadError` connect `chunk.test.js` to `DownloadError`, `worker-entry.test.js`, `manager.test.js`, `core.js`, `vanilla/main.js`, `core.test.js`, `check-browser.mjs`, `memory-store.js`, `expect.js`?**
+- **Why does `DownloadError` connect `DownloadError` to `example-server.test.js`, `worker-entry.test.js`, `manager.test.js`, `core.js`, `merge.test.js`, `vanilla/main.js`, `core.test.js`, `chunk.js`, `check-browser.mjs`, `expect.js`?**
   _High betweenness centrality (0.148) - this node is a cross-community bridge._
 - **Are the 8 inferred relationships involving `createDownloadManager()` (e.g. with `cancel()` and `destroy()`) actually correct?**
   _`createDownloadManager()` has 8 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `RFC-9110`, `RFC-9110`, `RFC-9110` to the rest of the system?**
   _3 weakly-connected nodes found - possible missing edges._
 - **Should `DownloadError` be split into smaller, more focused modules?**
-  _Cohesion score 0.06670584778136938 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.07708521529659741 - nodes in this community are weakly interconnected._
 - **Why does `fake-indexeddb` connect `devDependencies` to `worker-entry.test.js`, `package.json`?**
   _High betweenness centrality (0.098) - this node is a cross-community bridge._
 - **Are the 6 inferred relationships involving `createFakeClock()` (e.g. with `advance()` and `clearTimer()`) actually correct?**
   _`createFakeClock()` has 6 INFERRED edges - model-reasoned connections that need verification._
 - **Should `example-server.test.js` be split into smaller, more focused modules?**
-  _Cohesion score 0.11095305832147938 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.06836158192090395 - nodes in this community are weakly interconnected._

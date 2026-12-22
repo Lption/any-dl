@@ -8,13 +8,13 @@
  *
  * 1. `index.html` 引用的每个脚本都是 dist 里的文件，那是入口 chunk；
  * 2. 入口 chunk 里每一处 `new Worker("<地址>")`（或 `new Worker(new URL("<地址>", import.meta.url))`）指向的 JS 文件
- *    同时含 `ERR_RANGE_NOT_SUPPORTED` 与数据库名 `large-file-download-in-web`。那是 worker chunk，说明包的代码确实被打进
+ *    同时含 `ERR_RANGE_NOT_SUPPORTED` 与数据库名 `any-dl`。那是 worker chunk，说明包的代码确实被打进
  *    去了。按入口 chunk 构造 Worker 的地址找，不按字符串全盘找：一页可以构造好几个 Worker（`examples/vite` 有两种
  *    接入方式），别的 chunk 也可能带着这两个字符串（manager 的错误码表与调试日志前缀）；
  * 3. 每个 worker chunk 加载进一个 Worker 环境之后都会自举并应答命令。`src/worker/index.js` 靠模块尾部的顶层语句
  *    自举，只查字符串查不出这条语句有没有被打包工具摇掉，所以真的加载一次：把 dist 里的 JS 文件写进一个临时目录，
  *    在 Node 的 worker 线程里给它一个 `self`（消息转发到线程端口）和 fake-indexeddb，发一条 `list`，等它的应答。
- *    使用方在自己的 Worker 文件里 `import 'large-file-download-in-web/worker'` 时，这一行能不能留住取决于包的
+ *    使用方在自己的 Worker 文件里 `import 'any-dl/worker'` 时，这一行能不能留住取决于包的
  *    `sideEffects`（`package.json` 把入口列为例外），`examples/vite/download.worker.js` 守的就是这个。
  *
  * 通过时打印每个 worker chunk 的相对路径，退出码 0；断言不成立退出码 1；用法错误退出码 2。第 3 项要用到开发依赖
@@ -55,7 +55,7 @@ const SCRIPT_TAG = /<script\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>/gi
  */
 const WORKER_URL = /new Worker\s*\(\s*(?:new URL\s*\(\s*)?["']([^"']+)["']/g
 /** worker chunk 里必须同时出现的两个字符串：一个错误码与数据库名 */
-const WORKER_MARKERS = ['ERR_RANGE_NOT_SUPPORTED', 'large-file-download-in-web']
+const WORKER_MARKERS = ['ERR_RANGE_NOT_SUPPORTED', 'any-dl']
 /** 当作 JS 读的文件 */
 const JS_FILE = /\.[cm]?js$/
 /** worker chunk 加载后多久不应答就判为没有自举 */
@@ -378,9 +378,7 @@ export async function checkWorkerBundle(distDir, options = {}) {
   // 换个地方加载。Node 按离文件最近的 `package.json` 决定 `.js` 是 ES 模块还是 CommonJS（没有 `package.json` 时
   // 靠语法探测，Node 22.7 之前没有探测）：dist 在哪个项目里、用哪个版本的 Node 跑这个脚本，都不该影响断言。
   // JS 文件原样写进临时目录，相对位置不变，chunk 之间的相对导入照常成立
-  const stage = await mkdtemp(
-    join(tmpdir(), 'large-file-download-in-web-bundle-'),
-  )
+  const stage = await mkdtemp(join(tmpdir(), 'any-dl-bundle-'))
   try {
     await writeFile(join(stage, 'package.json'), '{"type":"module"}')
     for (const [file, text] of sources) {

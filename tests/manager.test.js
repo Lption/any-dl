@@ -898,12 +898,8 @@ describe('debug logging', () => {
     h.pool.script.list = () => []
     await h.manager.listTasks()
     assert.deepEqual(h.logs, [
-      ['[large-file-download-in-web]', '→', { type: 'list', requestId: 1 }],
-      [
-        '[large-file-download-in-web]',
-        '←',
-        { type: 'reply', requestId: 1, ok: true, result: [] },
-      ],
+      ['[any-dl]', '→', { type: 'list', requestId: 1 }],
+      ['[any-dl]', '←', { type: 'reply', requestId: 1, ok: true, result: [] }],
     ])
   })
 

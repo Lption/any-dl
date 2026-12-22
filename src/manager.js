@@ -403,7 +403,7 @@ export function createDownloadManager(options) {
   /** `debug` 打开时把收发的消息打到控制台；下载地址的查询串与请求头的值先打成占位符（`forLog`） */
   const log = debug
     ? (/** @type {unknown[]} */ ...args) =>
-        env.console?.log?.('[large-file-download-in-web]', ...args)
+        env.console?.log?.('[any-dl]', ...args)
     : () => {}
 
   /**

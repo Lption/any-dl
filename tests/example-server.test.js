@@ -909,7 +909,7 @@ describe('the demo server', () => {
     }
 
     // 路径穿越：两种目录之外的文件都拿不到
-    const marker = '"name": "large-file-download-in-web"'
+    const marker = '"name": "any-dl"'
     const escapes = [
       '/../package.json',
       '/src/../package.json',

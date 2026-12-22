@@ -3,7 +3,7 @@
 由 Graphify 0.9.131 的代码图谱生成，不要手工修改；图谱更新后重新生成。
 行号是符号定义所在的行。它是线索，事实以代码为准。
 
-## 文件一览（51 个文件，582 个符号）
+## 文件一览（51 个文件，584 个符号）
 
 每个文件一行：路径和符号数、最前面的几个符号、它在仓库内的依赖（导入、被导入、使用方）。
 
@@ -52,10 +52,10 @@
 - `tests/helpers/memory-store.js`（4） ｜ CHUNK_FIELDS、pick()、bucketFor()、createMemoryStore() ｜ 导入：`src/errors.js`、`src/types.js` ｜ 被导入：`tests/core.test.js`、`tests/manager.test.js`、`tests/merge.test.js`、`tests/worker-entry.test.js` ｜ 使用方：`tests/core.test.js`、`tests/manager.test.js`、`tests/merge.test.js`、`tests/worker-entry.test.js`
 - `tests/manager.test.js`（28） ｜ EVENTS、TASK、fullEnv()、createHarness()、assertRejected()、collect()、postMessage()、startedReply()、… ｜ 导入：`src/errors.js`、`src/manager.js`、`src/types.js`、`tests/helpers/expect.js`、`tests/helpers/fake-clock.js`、`tests/helpers/fake-fetch.js` 等 10 个
 - `tests/merge.test.js`（8） ｜ concat()、bytesIn()、piece()、fields()、taskOf()、storedTask()、setup()、WRITE_SEQUENCE ｜ 导入：`src/types.js`、`src/worker/merge.js`、`tests/helpers/expect.js`、`tests/helpers/fake-fetch.js`、`tests/helpers/fake-fs.js`、`tests/helpers/memory-store.js`
-- `tests/package.test.js`（1） ｜ pkg
+- `tests/package.test.js`（2） ｜ pkg、lock
 - `tests/protocol.test.js`（1） ｜ setup() ｜ 导入：`src/defaults.js`、`src/emitter.js`、`src/errors.js`、`src/protocol.js`、`src/types.js`、`tests/helpers/expect.js` 等 7 个
 - `tests/ranges.test.js`（7） ｜ closed()、makeRecord()、bytesOf()、missingBytes()、referenceSubtract()、mulberry32()、randomRecord() ｜ 导入：`src/types.js`、`src/worker/ranges.js`
-- `tests/readme.test.js`（2） ｜ readme、section() ｜ 导入：`src/defaults.js`、`src/errors.js`、`src/protocol.js`
+- `tests/readme.test.js`（3） ｜ readme、OLD_NAME、section() ｜ 导入：`src/defaults.js`、`src/errors.js`、`src/protocol.js`
 - `tests/storage.test.js`（16） ｜ deleteDatabase()、withStore()、openBareDatabase()、fakeDatabase()、bytesOf()、bytesIn()、handleOf()、task()、… ｜ 导入：`package.json`、`src/defaults.js`、`src/errors.js`、`src/types.js`、`src/worker/storage.js`、`tests/helpers/expect.js`
 - `tests/worker-entry.test.js`（19） ｜ REPO、LISTENED、lockName()、RUN、HANGING_FETCH()、createFakeTarget()、until()、replies()、… ｜ 导入：`package.json`、`src/defaults.js`、`src/errors.js`、`src/types.js`、`src/worker/core.js`、`src/worker/index.js` 等 12 个
 
@@ -70,7 +70,7 @@
 - fake-indexeddb：`package.json`
 - globals：`package.json`
 - prettier：`package.json`
-- ref_large_file_download_in_web：`examples/vite/download.worker.js`、`examples/vite/main.js`
+- ref_any_dl：`examples/vite/download.worker.js`、`examples/vite/main.js`
 - ref_node_assert：`tests/check-browser.test.js`、`tests/check-worker-bundle.test.js`、`tests/chunk.test.js`、`tests/ci-workflow.test.js`、`tests/core.test.js`、`tests/dependencies.test.js` 等 16 个
 - ref_node_child_process：`scripts/check-browser.mjs`、`tests/check-browser.test.js`、`tests/core.test.js`、`tests/example-server.test.js`、`tests/worker-entry.test.js`
 - ref_node_crypto：`examples/vanilla/demo-content.mjs`、`tests/check-browser.test.js`、`tests/example-server.test.js`
@@ -306,7 +306,7 @@ scripts/check-worker-bundle.mjs:119  def toDistPath()
 scripts/check-worker-bundle.mjs:153  def fakeIndexedDbUrl()
 scripts/check-worker-bundle.mjs:186  def probeWorkerChunk()
 scripts/check-worker-bundle.mjs:312  def checkWorkerBundle()
-scripts/check-worker-bundle.mjs:412  def main()
+scripts/check-worker-bundle.mjs:410  def main()
 src/defaults.js:14  var DEFAULTS
 src/defaults.js:28  var CONSTANTS
 src/defaults.js:74  def show()
@@ -448,9 +448,9 @@ tests/check-browser.test.js:27  var REPO_ROOT
 tests/check-browser.test.js:29  var NODE_MAJOR
 tests/check-browser.test.js:381  def getFileHandle()
 tests/check-browser.test.js:406  def on()
-tests/check-worker-bundle.test.js:35  def entryChunk()
-tests/check-worker-bundle.test.js:43  def page()
-tests/check-worker-bundle.test.js:65  def dist()
+tests/check-worker-bundle.test.js:34  def entryChunk()
+tests/check-worker-bundle.test.js:42  def page()
+tests/check-worker-bundle.test.js:64  def dist()
 tests/chunk.test.js:41  def optionsFor()
 tests/chunk.test.js:74  def setup()
 tests/chunk.test.js:86  def serve()
@@ -574,27 +574,27 @@ tests/manager.test.js:75  def createHarness()
 tests/manager.test.js:136  def assertRejected()
 tests/manager.test.js:150  def collect()
 tests/manager.test.js:814  def postMessage()
-tests/manager.test.js:1025  def startedReply()
-tests/manager.test.js:1037  def newFile()
-tests/manager.test.js:1047  def existingFile()
-tests/manager.test.js:1057  def newDirectory()
-tests/manager.test.js:1073  def newTask()
-tests/manager.test.js:1092  def directoryTask()
-tests/manager.test.js:1102  def saveFileTask()
-tests/manager.test.js:1107  def storeRecord()
-tests/manager.test.js:1119  def startMessages()
-tests/manager.test.js:1129  def callsOf()
-tests/manager.test.js:1915  def timeOut()
-tests/manager.test.js:2522  def running()
-tests/manager.test.js:3045  var TERMINALS
-tests/manager.test.js:3051  def content30()
-tests/manager.test.js:3065  def createIntegration()
-tests/manager.test.js:3131  def until()
-tests/manager.test.js:3143  def terminalsOf()
-tests/manager.test.js:3154  def rangesOf()
-tests/manager.test.js:3167  def assertSameBytes()
-tests/manager.test.js:3177  def startMessagesOf()
-tests/manager.test.js:3191  def cancelWhileCleanupFails()
+tests/manager.test.js:1021  def startedReply()
+tests/manager.test.js:1033  def newFile()
+tests/manager.test.js:1043  def existingFile()
+tests/manager.test.js:1053  def newDirectory()
+tests/manager.test.js:1069  def newTask()
+tests/manager.test.js:1088  def directoryTask()
+tests/manager.test.js:1098  def saveFileTask()
+tests/manager.test.js:1103  def storeRecord()
+tests/manager.test.js:1115  def startMessages()
+tests/manager.test.js:1125  def callsOf()
+tests/manager.test.js:1911  def timeOut()
+tests/manager.test.js:2518  def running()
+tests/manager.test.js:3041  var TERMINALS
+tests/manager.test.js:3047  def content30()
+tests/manager.test.js:3061  def createIntegration()
+tests/manager.test.js:3127  def until()
+tests/manager.test.js:3139  def terminalsOf()
+tests/manager.test.js:3150  def rangesOf()
+tests/manager.test.js:3163  def assertSameBytes()
+tests/manager.test.js:3173  def startMessagesOf()
+tests/manager.test.js:3187  def cancelWhileCleanupFails()
 tests/merge.test.js:38  def concat()
 tests/merge.test.js:51  def bytesIn()
 tests/merge.test.js:62  def piece()
@@ -604,6 +604,7 @@ tests/merge.test.js:87  def storedTask()
 tests/merge.test.js:100  def setup()
 tests/merge.test.js:156  var WRITE_SEQUENCE
 tests/package.test.js:10  var pkg
+tests/package.test.js:17  var lock
 tests/protocol.test.js:219  def setup()
 tests/ranges.test.js:16  def closed()
 tests/ranges.test.js:27  def makeRecord()
@@ -613,7 +614,8 @@ tests/ranges.test.js:78  def referenceSubtract()
 tests/ranges.test.js:92  def mulberry32()
 tests/ranges.test.js:107  def randomRecord()
 tests/readme.test.js:13  var readme
-tests/readme.test.js:21  def section()
+tests/readme.test.js:19  var OLD_NAME
+tests/readme.test.js:27  def section()
 tests/storage.test.js:19  def deleteDatabase()
 tests/storage.test.js:40  def withStore()
 tests/storage.test.js:56  def openBareDatabase()
@@ -628,8 +630,8 @@ tests/storage.test.js:201  var RECORD_FIELDS
 tests/storage.test.js:215  var CHUNK_FIELDS
 tests/storage.test.js:218  def causeOf()
 tests/storage.test.js:222  def callsOn()
-tests/storage.test.js:303  def open()
-tests/storage.test.js:560  def bound()
+tests/storage.test.js:349  def open()
+tests/storage.test.js:606  def bound()
 tests/worker-entry.test.js:38  var REPO
 tests/worker-entry.test.js:41  var LISTENED
 tests/worker-entry.test.js:43  def lockName()

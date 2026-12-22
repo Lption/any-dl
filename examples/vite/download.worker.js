@@ -6,4 +6,4 @@
  * 把 `src/worker/index.js` 列为例外，这一行导入才不会被整行摇掉、Worker 才会启动。仓库根目录的
  * `npm run check:bundler` 守着这一点（`scripts/check-worker-bundle.mjs` 会真的加载打出来的 chunk）。
  */
-import 'large-file-download-in-web/worker'
+import 'any-dl/worker'

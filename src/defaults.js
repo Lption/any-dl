@@ -33,10 +33,10 @@ export const CONSTANTS = Object.freeze({
   /** 一次运行内进度最多归零几次，超过结束为 `ERR_FILE_CHANGED` */
   MAX_RESETS: 2,
   /** IndexedDB 的库名，也是产物断言脚本查找的标识 */
-  DB_NAME: 'large-file-download-in-web',
+  DB_NAME: 'any-dl',
   DB_VERSION: 1,
   /** Web Locks 的名字前缀，后面接任务 id */
-  LOCK_PREFIX: 'large-file-download-in-web:',
+  LOCK_PREFIX: 'any-dl:',
 })
 
 /** 7 个运行参数的键，顺序即解析结果的键顺序 */

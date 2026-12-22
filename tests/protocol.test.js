@@ -441,9 +441,9 @@ describe('defaults', () => {
       WATCHDOG_INTERVAL_MS: 1000,
       RETRY_BACKOFF_CAP_MS: 30000,
       MAX_RESETS: 2,
-      DB_NAME: 'large-file-download-in-web',
+      DB_NAME: 'any-dl',
       DB_VERSION: 1,
-      LOCK_PREFIX: 'large-file-download-in-web:',
+      LOCK_PREFIX: 'any-dl:',
     })
   })
 

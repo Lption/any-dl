@@ -1,4 +1,4 @@
-# large-file-download-in-web
+# any-dl
 
 Resumable large file download for the web: parallel `Range` requests in a Worker, IndexedDB checkpoints and direct-to-disk writing through the File System Access API. Zero runtime dependencies, native ES Modules, no build step. Chromium 116 and later only.
 
@@ -24,19 +24,19 @@ Resumable large file download for the web: parallel `Range` requests in a Worker
 本包不发布到 npm，通过 git 地址安装：
 
 ```sh
-npm install git+https://github.com/Lption/large-file-download-in-web.git
+npm install git+https://github.com/Lption/any-dl.git
 ```
 
-仓库是公开的，HTTPS 与 SSH 地址都可以，SSH 写法是 `npm install git+ssh://git@github.com:Lption/large-file-download-in-web.git`。安装后没有构建步骤。
+仓库是公开的，HTTPS 与 SSH 地址都可以，SSH 写法是 `npm install git+ssh://git@github.com:Lption/any-dl.git`。安装后没有构建步骤。
 
 ## 提供 Worker
 
-下载都在一个 Worker 里进行，主线程只负责选文件、收发消息和转发事件。`createDownloadManager()` 的 `createWorker` 必须返回一个 Worker，它运行的是库的 Worker 入口（`large-file-download-in-web/worker`）。Worker 在第一次需要它时才创建，崩溃之后在下次调用时重建。
+下载都在一个 Worker 里进行，主线程只负责选文件、收发消息和转发事件。`createDownloadManager()` 的 `createWorker` 必须返回一个 Worker，它运行的是库的 Worker 入口（`any-dl/worker`）。Worker 在第一次需要它时才创建，崩溃之后在下次调用时重建。
 
 ### Vite：`?worker` 直接指向包的 Worker 入口
 
 ```js
-import DownloadWorker from 'large-file-download-in-web/worker?worker'
+import DownloadWorker from 'any-dl/worker?worker'
 
 const manager = createDownloadManager({
   createWorker: () => new DownloadWorker(),
@@ -50,7 +50,7 @@ const manager = createDownloadManager({
 ```js
 // download.worker.js
 // 只为了副作用导入：库的入口在模块尾部的顶层语句里完成自举
-import 'large-file-download-in-web/worker'
+import 'any-dl/worker'
 ```
 
 ```js
@@ -63,20 +63,16 @@ Vite 默认把 `?worker` 打成经典 Worker（IIFE），库在经典 Worker 和
 
 ### 无打包器
 
-把仓库里的 `src/` 目录原样拷到静态目录，保持相对结构，例如 `/vendor/large-file-download-in-web/src/`：
+把仓库里的 `src/` 目录原样拷到静态目录，保持相对结构，例如 `/vendor/any-dl/src/`：
 
 ```js
-import { createDownloadManager } from '/vendor/large-file-download-in-web/src/index.js'
+import { createDownloadManager } from '/vendor/any-dl/src/index.js'
 
 const manager = createDownloadManager({
   createWorker: () =>
-    new Worker(
-      new URL(
-        '/vendor/large-file-download-in-web/src/worker/index.js',
-        location.origin,
-      ),
-      { type: 'module' },
-    ),
+    new Worker(new URL('/vendor/any-dl/src/worker/index.js', location.origin), {
+      type: 'module',
+    }),
 })
 ```
 
@@ -89,11 +85,8 @@ Worker 入口是包的 `./worker` 子路径。按你的打包工具文档里加�
 ## 快速上手
 
 ```js
-import {
-  createDownloadManager,
-  DownloadError,
-} from 'large-file-download-in-web'
-import DownloadWorker from 'large-file-download-in-web/worker?worker'
+import { createDownloadManager, DownloadError } from 'any-dl'
+import DownloadWorker from 'any-dl/worker?worker'
 
 const manager = createDownloadManager({
   // 必填：返回一个运行库 Worker 入口的 Worker，这里用 Vite 的 ?worker 写法
@@ -147,8 +140,8 @@ for (const task of await manager.listTasks()) {
 仓库自带一个不依赖任何框架的示例页和一台支持 `Range` 的演示服务器：
 
 ```sh
-git clone https://github.com/Lption/large-file-download-in-web.git
-cd large-file-download-in-web
+git clone https://github.com/Lption/any-dl.git
+cd any-dl
 npm install
 npm run example
 ```
@@ -157,14 +150,14 @@ npm run example
 
 ### 效果图
 
-一个 1200 MiB 的任务下载到一半时的样子，图在 `examples/vanilla/screenshot.png`：
+一个 200 MiB 的任务下载到四分之一时的样子，图在 `examples/vanilla/screenshot.png`：
 
-![示例页：可下载文件列表，以及一个已合并 500 MiB、下载到一半的 1200 MiB 任务](examples/vanilla/screenshot.png)
+![示例页：可下载文件列表，以及一个已缓冲 50 MiB、下载到四分之一的 200 MiB 任务](examples/vanilla/screenshot.png)
 
 ## 工作方式
 
 - **规划**：文件按 `chunkSize` 切成区间，每批并发 `parallel` 个 `Range` 请求。没传 `fileSize` 时先请求第一个分片，从它的 `Content-Range` 里读出总大小。
-- **落库**：每个分片下载完就立刻写进 IndexedDB（库名 `large-file-download-in-web`，`tasks`、`chunks` 两个对象仓库），然后发一次 `progress`。
+- **落库**：每个分片下载完就立刻写进 IndexedDB（库名 `any-dl`，`tasks`、`chunks` 两个对象仓库），然后发一次 `progress`。
 - **合并**：已缓冲的字节达到 `mergeThresholdBytes` 时，在批末把从文件开头算起连续的那一段写进目标文件，再删掉对应的分片记录。阈值在每批结束时检查，所以实际缓冲可以超过阈值至多一批，默认最多约 1.25 GiB（1 GiB 加一批 5 × 50 MiB）；服务器截短 `Range` 时一批按截短的长度计，更小；靠前的区间持续失败时一批只有一个请求（见下）。这些缓冲占用浏览器的存储配额。
 - **重试**：网络错误、空闲超时（一个请求 `idleTimeoutMs` 内没有任何字节到达）、响应体比声明的短、408/425/429/5xx 都可以重试。一个区间重试 `maxRetries` 次仍失败（间隔从 `retryDelayMs` 起指数增长，上限 30 秒），就被放回队尾，任务继续；一个任务在 `maxStallMs` 内没有任何进展才暂停，带着最后一次失败的原因。靠前的区间一直失败时，后面下好的分片写不进文件，缓冲会越过阈值；这时每批只发排在最前面的那一个请求，直到合并重新写出字节。
 - **不重试的失败**：401、403、404 这类状态不重试，同批其余分片下完后任务立即暂停，处理完由使用方 `resume()`。服务器忽略 `Range`、响应不合规这类不改服务器就没法继续的错误，任务直接以 `error` 结束。
