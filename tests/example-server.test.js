@@ -1177,6 +1177,37 @@ describe('example page (the half of main.js that does not touch the DOM)', () =>
     )
   })
 
+  test('the address bar overrides chunkSize (bytes); the default leaves it to the library', () => {
+    // 真实浏览器检查的「中速 200 MiB」靠它把分片改成 5 MiB：一批 25 MiB，中途停得下来
+    assert.deepEqual(pageDefaults('?chunkSize=5242880'), {
+      defaults: {
+        mergeThresholdBytes: 300 * MiB,
+        maxStallMs: 10 * 1000,
+        chunkSize: 5 * MiB,
+      },
+      warnings: [],
+    })
+    // 不写时不传：分片大小沿用库的默认值
+    assert.equal('chunkSize' in pageDefaults('').defaults, false)
+    // 与别的参数写法、校验都一样：正整数才用，其余忽略并提醒
+    assert.equal(
+      pageDefaults('?chunkSize=1048576&maxStallMs=60000').defaults.chunkSize,
+      MiB,
+    )
+    for (const bad of ['abc', '0', '-5', '1.5', '1e3', '']) {
+      const { defaults, warnings } = pageDefaults(`?chunkSize=${bad}`)
+      assert.equal('chunkSize' in defaults, false, bad)
+      assert.deepEqual(warnings, [
+        `地址栏参数 chunkSize=${bad} 不是正整数，已忽略`,
+      ])
+    }
+    // 它不进下载地址：不是故障参数，只是页面交给库的默认值
+    assert.equal(
+      new URL(downloadUrl(PAGE, 'demo-10MiB.bin', '?chunkSize=5242880')).search,
+      '',
+    )
+  })
+
   test('the task handed to start(): the fixed header, the size, the cached directory', () => {
     const file = known('demo-10MiB.bin')
     const context = {

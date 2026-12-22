@@ -136,7 +136,8 @@ export function downloadUrl(base, fileName, search) {
 
 /**
  * 页面给 manager 的默认参数：阈值 300 MiB、停滞预算 10 秒，便于在 1.2 GiB 的文件上观察多次合并与停滞暂停。
- * 地址栏上的 `maxStallMs`、`idleTimeoutMs`（毫秒）覆盖它们；写了但不是正整数的值忽略，并给出提醒。
+ * 地址栏上的 `maxStallMs`、`idleTimeoutMs`（毫秒）与 `chunkSize`（字节）覆盖它们；写了但不是正整数的值忽略，并给出提醒。
+ * `chunkSize` 是给自动化检查用的：把分片改成 5 MiB，200 MiB 的文件才有足够多的批，可以在中途暂停、刷新、取消。
  *
  * @param {string} search
  * @returns {{ defaults: RunOptionDefaults, warnings: string[] }}
@@ -167,6 +168,8 @@ export function pageDefaults(search) {
   }
   const idleTimeoutMs = positiveInteger('idleTimeoutMs', undefined)
   if (idleTimeoutMs !== undefined) defaults.idleTimeoutMs = idleTimeoutMs
+  const chunkSize = positiveInteger('chunkSize', undefined)
+  if (chunkSize !== undefined) defaults.chunkSize = chunkSize
   return { defaults, warnings }
 }
 

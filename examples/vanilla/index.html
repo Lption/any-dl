@@ -21,8 +21,8 @@
       <section aria-labelledby="files-title">
         <h2 id="files-title">可下载文件</h2>
         <p class="hint">
-          地址栏上的故障参数（<code>throttle</code>、<code>failEvery</code>、<code>failRange</code>、<code>maxRange</code>、<code>stall</code>、<code>noRange</code>、<code>authFailFrom</code>）会原样附加到每个下载地址上，刷新页面后新的值生效。<code>maxStallMs</code>、<code>idleTimeoutMs</code>（毫秒）覆盖页面的默认值：停滞预算
-          10 秒，空闲超时沿用库的 30 秒。
+          地址栏上的故障参数（<code>throttle</code>、<code>failEvery</code>、<code>failRange</code>、<code>maxRange</code>、<code>stall</code>、<code>noRange</code>、<code>authFailFrom</code>）会原样附加到每个下载地址上，刷新页面后新的值生效。<code>maxStallMs</code>、<code>idleTimeoutMs</code>（毫秒）与<code>chunkSize</code>（字节数，分片大小）覆盖页面的默认值：停滞预算
+          10 秒，空闲超时沿用库的 30 秒，不写时分片大小沿用库的 50 MiB。
         </p>
         <ul id="files" class="files">
           <li class="empty">正在读取文件列表…</li>
