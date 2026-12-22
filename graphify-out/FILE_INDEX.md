@@ -3,11 +3,11 @@
 由 Graphify 0.9.131 的代码图谱生成，不要手工修改；图谱更新后重新生成。
 行号是符号定义所在的行。它是线索，事实以代码为准。
 
-## 文件一览（51 个文件，584 个符号）
+## 文件一览（51 个文件，586 个符号）
 
 每个文件一行：路径和符号数、最前面的几个符号、它在仓库内的依赖（导入、被导入、使用方）。
 
-- `.github/workflows/ci.yml`（17） ｜ name、on、push、branches、pull_request、permissions、contents、jobs、…
+- `.github/workflows/ci.yml`（19） ｜ name、on、push、branches、pull_request、permissions、contents、jobs、…
 - `eslint.config.js`（1） ｜ baseLanguage ｜ 导入：`package.json`
 - `examples/vanilla/demo-content.mjs`（14） ｜ BLOCK_SIZE、PIECE_SIZE、DEMO_FILES、demoFileNamed()、sfc32()、blockRandom()、fillBlock()、scratch、… ｜ 被导入：`examples/vanilla/server.mjs`、`scripts/check-browser.mjs`、`tests/example-server.test.js` ｜ 使用方：`examples/vanilla/server.mjs`、`tests/example-server.test.js`
 - `examples/vanilla/main.js`（30） ｜ vanilla/main.js、AUTH_HEADERS、FAULT_KEYS、parseFileList()、downloadUrl()、pageDefaults()、buildTask()、newRow()、… ｜ 导入：`src/errors.js`、`src/index.js`、`src/manager.js`、`src/types.js` ｜ 被导入：`tests/example-server.test.js` ｜ 使用方：`tests/example-server.test.js`
@@ -110,6 +110,8 @@
 .github/workflows/ci.yml:24  var node-version
 .github/workflows/ci.yml:25  var cache
 .github/workflows/ci.yml:26  var run
+.github/workflows/ci.yml:31  var env
+.github/workflows/ci.yml:32  var CHROME_NO_SANDBOX
 eslint.config.js:6  var baseLanguage
 examples/vanilla/demo-content.mjs:27  var BLOCK_SIZE
 examples/vanilla/demo-content.mjs:29  var PIECE_SIZE

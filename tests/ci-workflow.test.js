@@ -23,21 +23,32 @@ const actions = [...workflow.matchAll(/^\s*-\s*uses:\s*(\S+)/gm)].map((match) =>
 )
 
 describe('.github/workflows/ci.yml', () => {
-  it('runs on push to main and on pull requests', () => {
+  it('runs on push to main, on push to feat/** branches, and on pull requests', () => {
+    // 开发分支叫 feat/<名字>：分支上的每次推送都要跑 CI，合入 main 之前就看到结论
     assert.match(
       workflow,
-      /^on:\n {2}push:\n {4}branches: \[main\]\n {2}pull_request:\n/m,
+      /^on:\n {2}push:\n {4}branches: \[main, 'feat\/\*\*'\]\n {2}pull_request:\n/m,
     )
   })
 
-  it('checks out, sets up Node 22 with the npm cache, then runs three commands in order', () => {
+  it('checks out, sets up Node 22 with the npm cache, then runs four commands in order', () => {
     assert.deepEqual(actions, ['actions/checkout', 'actions/setup-node'])
     assert.match(workflow, /^ {10}node-version: 22\n {10}cache: npm$/m)
     assert.deepEqual(runSteps, [
       'npm ci',
       'npm run check',
       'npm run check:bundler',
+      'npm run check:browser',
     ])
+  })
+
+  it('runs the browser check with the sandbox switched off', () => {
+    // 脚本见到 CHROME_NO_SANDBOX=1 才给 Chrome 加 --no-sandbox（按字符串 '1' 比较）。
+    // 这一行丢了，本地的检查照样过，只有 CI 上那一遍会失败
+    assert.match(
+      workflow,
+      /^ {6}- run: npm run check:browser\n {8}env:\n {10}CHROME_NO_SANDBOX: '1'$/m,
+    )
   })
 
   it('calls nothing but npm ci and scripts that package.json defines', () => {
@@ -53,6 +64,13 @@ describe('.github/workflows/ci.yml', () => {
         )
       }
     }
+    // 头注释第一行列出的命令就是这里跑的命令：多一步、少一步、顺序不同都不对
+    const listed = /（([^（）]*)）/.exec(workflow.split('\n')[0])?.[1]
+    assert.deepEqual(
+      listed?.split('、'),
+      runSteps,
+      'the header comment lists other commands than the steps run',
+    )
   })
 
   it('asks for read access only and bounds the running time', () => {
