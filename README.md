@@ -443,4 +443,4 @@ npm run check:browser    # 在无头 Chrome 里把示例页的 20 个场景跑�
 
 它跑在 OPFS 目录下（拿 OPFS 根目录充当用户选的目录），下面这些覆盖不到，脚本每次运行都会在输出末尾列出来：真实的目录选择框、权限框与另存为对话框（由替换过的函数代替）；用户目录下的文件系统——在无头 Chrome 的 OPFS 目录下实测到重开需要复制已有内容、合并时交换文件与已合并前缀一样大，用户目录下没有实测，是整份复制还是写时复制、代价多大随平台实现不同；慢速磁盘上的表现；Windows 与 macOS、Linux 之外的其它平台；磁盘写满与文件被别的程序占用；持续数小时的下载与大于 1200 MiB 的文件；同一浏览器配置之外的跨标签页情形。
 
-CI 在推送到 `main` 与 `feat/**` 分支时以及所有 pull request 上触发，跑 `npm ci`、`npm run check`、`npm run check:bundler`、`npm run check:browser`。
+CI 在推送到 `main`、`release` 与 `feat/**` 分支时以及所有 pull request 上触发，跑 `npm ci`、`npm run check`、`npm run check:bundler`、`npm run check:browser`。

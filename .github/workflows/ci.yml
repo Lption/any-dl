@@ -4,7 +4,7 @@ name: CI
 
 on:
   push:
-    branches: [main, 'feat/**']
+    branches: [main, release, 'feat/**']
   pull_request:
 
 # 只需要读取仓库内容

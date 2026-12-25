@@ -23,11 +23,13 @@ const actions = [...workflow.matchAll(/^\s*-\s*uses:\s*(\S+)/gm)].map((match) =>
 )
 
 describe('.github/workflows/ci.yml', () => {
-  it('runs on push to main, on push to feat/** branches, and on pull requests', () => {
-    // 开发分支叫 feat/<名字>：分支上的每次推送都要跑 CI，合入 main 之前就看到结论
+  it('runs on push to main, release and feat/** branches, and on pull requests', () => {
+    // 开发分支叫 feat/<名字>：分支上的每次推送都要跑 CI，合入之前就看到结论。
+    // 合入之后推送的是 release（默认分支）与 main（上一个正式版本的备份），都要在列表里：
+    // 少一个，那个分支上的推送就没有 CI 结论
     assert.match(
       workflow,
-      /^on:\n {2}push:\n {4}branches: \[main, 'feat\/\*\*'\]\n {2}pull_request:\n/m,
+      /^on:\n {2}push:\n {4}branches: \[main, release, 'feat\/\*\*'\]\n {2}pull_request:\n/m,
     )
   })
 

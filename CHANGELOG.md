@@ -29,7 +29,7 @@
 - `overwrite: true` 的替换时机：分块直写改到拼接完成时（原来在第一次合并时）；单文件直写仍在第一次提交时。
 - 错误码含义的几处扩大：`ERR_FILE_CHANGED` 还包括分块文件（分块直写）或目标文件（单文件直写）在一次运行内被截短或删除超过 2 次；`ERR_WRITE_FAILED` 还包括读写分块文件、分块目录失败与收尾时目标文件的大小不对；`ERR_INCOMPLETE` 不再出现在直接写盘的任务上；`start()` 的 `ERR_INVALID_TASK`、`ERR_PERMISSION_DENIED` 多一种来由——在目标目录里建不了分块目录。
 - **不兼容**：包名改成 `any-dl`（旧包名与旧库名见 README 的升级须知），仓库地址改为 `git@github.com:Lption/any-dl.git`；IndexedDB 的库名改为 `any-dl`，Web Locks 名字的前缀改为 `any-dl:`。升级后要改安装地址与每一处 `import`（含 `any-dl/worker` 子路径）；旧库名下的任务记录不再被读取、续传不了，目录里的半截文件与旧库的数据需要手动清理。
-- CI 在 `feat/**` 分支的推送上也触发。
+- CI 在 `release` 与 `feat/**` 分支的推送上也触发。
 
 ## [0.1.0] - 未发布
 

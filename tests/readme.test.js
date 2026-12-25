@@ -378,8 +378,8 @@ describe('README.md', () => {
     // 两种参数
     assert.ok(dev.includes('`npm run check:browser -- --quick`'))
     assert.ok(dev.includes('`npm run check:browser -- --screenshot <路径>`'))
-    // CI 的触发条件
-    assert.ok(dev.includes('`main` 与 `feat/**`'))
+    // CI 的触发条件：合入之后默认分支是 release，它上面的推送也要跑
+    assert.ok(dev.includes('推送到 `main`、`release` 与 `feat/**` 分支'))
     assert.ok(dev.includes('pull request'))
     assert.ok(dev.includes('`npm run check:browser`'))
     // 效果图由同一条命令产出，路径不变
@@ -435,13 +435,13 @@ describe('CHANGELOG.md', () => {
         changed.includes('`removeFile: false`') &&
         changed.includes('`resume()`'),
     )
-    // overwrite 的替换时机、错误码的扩大、改名、CI 触发
+    // overwrite 的替换时机、错误码的扩大、改名、CI 触发（release 与 feat/** 的推送上都跑）
     assert.ok(changed.includes('`overwrite: true` 的替换时机'))
     assert.ok(changed.includes('`ERR_INCOMPLETE`'))
     assert.ok(
       changed.includes('`any-dl:`') && changed.includes('README 的升级须知'),
     )
-    assert.ok(changed.includes('`feat/**`'))
+    assert.ok(changed.includes('`release` 与 `feat/**`'))
     // 刷新之后留下的交换文件
     assert.ok(changed.includes('`.crswap`') && changed.includes('本库不清理它'))
   })
