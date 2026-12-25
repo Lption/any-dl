@@ -1154,13 +1154,18 @@ describe('example page (the half of main.js that does not touch the DOM)', () =>
     assert.deepEqual([...tricky.searchParams], [['stall', '1']])
   })
 
-  test('page defaults: a 300 MiB threshold and a 10 s stall budget, accepted by the library', () => {
-    // 5 片一批、每片 50 MiB，阈值在批末检查：首次合并发生在已缓冲 500 MiB 时
+  test('page defaults: a 300 MiB threshold, a 300 MiB commit interval and a 10 s stall budget, accepted by the library', () => {
+    // 5 片一批、每片 50 MiB，阈值在批末检查：首次合并发生在已缓冲 500 MiB 时。提交间隔与它并列：
+    // 1.2 GiB 的另存为下载因此有多次提交
     assert.deepEqual(pageDefaults(''), {
-      defaults: { mergeThresholdBytes: 300 * MiB, maxStallMs: 10 * 1000 },
+      defaults: {
+        mergeThresholdBytes: 300 * MiB,
+        commitIntervalBytes: 300 * MiB,
+        maxStallMs: 10 * 1000,
+      },
       warnings: [],
     })
-    // 其余 6 个运行参数由库填上它的默认值（`requestTimeoutMs` 是 manager 选项，不在运行参数里）
+    // 其余 5 个运行参数由库填上它的默认值（`requestTimeoutMs` 是 manager 选项，不在运行参数里）
     assert.deepEqual(resolveRunOptions({}, pageDefaults('').defaults), {
       chunkSize: DEFAULTS.chunkSize,
       parallel: DEFAULTS.parallel,
@@ -1168,7 +1173,7 @@ describe('example page (the half of main.js that does not touch the DOM)', () =>
       retryDelayMs: DEFAULTS.retryDelayMs,
       idleTimeoutMs: DEFAULTS.idleTimeoutMs,
       mergeThresholdBytes: 300 * MiB,
-      commitIntervalBytes: DEFAULTS.commitIntervalBytes,
+      commitIntervalBytes: 300 * MiB,
       maxStallMs: 10 * 1000,
     })
   })
@@ -1178,6 +1183,7 @@ describe('example page (the half of main.js that does not touch the DOM)', () =>
     assert.deepEqual(pageDefaults('?maxStallMs=60000&idleTimeoutMs=5000'), {
       defaults: {
         mergeThresholdBytes: 300 * MiB,
+        commitIntervalBytes: 300 * MiB,
         maxStallMs: 60000,
         idleTimeoutMs: 5000,
       },
@@ -1185,6 +1191,7 @@ describe('example page (the half of main.js that does not touch the DOM)', () =>
     })
     assert.deepEqual(pageDefaults('?idleTimeoutMs=5000').defaults, {
       mergeThresholdBytes: 300 * MiB,
+      commitIntervalBytes: 300 * MiB,
       maxStallMs: 10 * 1000,
       idleTimeoutMs: 5000,
     })
@@ -1207,6 +1214,7 @@ describe('example page (the half of main.js that does not touch the DOM)', () =>
     assert.deepEqual(pageDefaults('?chunkSize=5242880'), {
       defaults: {
         mergeThresholdBytes: 300 * MiB,
+        commitIntervalBytes: 300 * MiB,
         maxStallMs: 10 * 1000,
         chunkSize: 5 * MiB,
       },
@@ -1229,6 +1237,38 @@ describe('example page (the half of main.js that does not touch the DOM)', () =>
     // 它不进下载地址：不是故障参数，只是页面交给库的默认值
     assert.equal(
       new URL(downloadUrl(PAGE, 'demo-10MiB.bin', '?chunkSize=5242880')).search,
+      '',
+    )
+  })
+
+  test('the address bar overrides commitIntervalBytes (bytes); the page default is 300 MiB', () => {
+    // TC-187：写法与校验同 maxStallMs。真实浏览器检查的单文件直写场景靠它把提交间隔调小，看得到多次提交
+    assert.deepEqual(pageDefaults('?commitIntervalBytes=20971520'), {
+      defaults: {
+        mergeThresholdBytes: 300 * MiB,
+        commitIntervalBytes: 20 * MiB,
+        maxStallMs: 10 * 1000,
+      },
+      warnings: [],
+    })
+    // 与别的参数互不影响
+    assert.equal(
+      pageDefaults('?commitIntervalBytes=1048576&maxStallMs=60000').defaults
+        .commitIntervalBytes,
+      MiB,
+    )
+    for (const bad of ['abc', '0', '-5', '1.5', '1e3', '']) {
+      const { defaults, warnings } = pageDefaults(`?commitIntervalBytes=${bad}`)
+      assert.equal(defaults.commitIntervalBytes, 300 * MiB, bad)
+      assert.deepEqual(warnings, [
+        `地址栏参数 commitIntervalBytes=${bad} 不是正整数，已忽略`,
+      ])
+    }
+    // 它不进下载地址：只是页面交给库的默认值
+    assert.equal(
+      new URL(
+        downloadUrl(PAGE, 'demo-10MiB.bin', '?commitIntervalBytes=20971520'),
+      ).search,
       '',
     )
   })

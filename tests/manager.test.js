@@ -3055,7 +3055,7 @@ describe('cancel()', () => {
   })
 })
 
-/* ------------- T5（第二期）：选写入方式，含第一批的临时规则 -------------- */
+/* ------------- T5、T9（第二期）：选写入方式 -------------- */
 
 /** `demo.bin` 的分块目录在测试里的名字：文件名的前缀、确定性 uuid 的那 8 位、后缀 */
 const PARTS = `demo.bin.${UUID_TAG}.parts`
@@ -3368,50 +3368,161 @@ describe('start() · the writing mode of a new task', () => {
     assert.deepEqual(h.timeline, [])
   })
 
-  test('TEMP rule: a task that cannot reach a directory handle falls back to buffered writing, and an explicit direct is refused', async () => {
-    // 第一批的临时规则（方案 3.15 第 5 步）。T9 换成最终规则之后，这两类任务是单文件直写（TC-161、TC-162）
+  test('a task that only gives a fileHandle is single-file direct writing: nothing is created and no directory is sent', async () => {
+    // TC-162：文件句柄拿不到所在目录，走单文件直写
     const h = createHarness({ writeMode: undefined })
-    // 只给 fileHandle：管理器的缺省是 'direct'，按缓冲写盘发出
-    await h.manager.start(newTask(newFile(h)))
+    const file = newFile(h)
+    await h.manager.start(newTask(file))
     const byHandle = startMessages(h)[0].task
-    assert.equal(byHandle.writeMode, 'buffered')
+    assert.deepEqual(
+      [
+        byHandle.writeMode,
+        byHandle.directLayout,
+        byHandle.fileHandle,
+        byHandle.owned,
+      ],
+      ['direct', 'single-file', file.handle, true],
+    )
+    // 不带目录句柄、不带分块目录的名字；使用方的原始字段加上 manager 算出的四项，没有别的键
+    assert.deepEqual(
+      ['directoryHandle', 'partsName'].map((key) => key in byHandle),
+      [false, false],
+    )
+    assert.deepEqual(Object.keys(byHandle).sort(), [
+      'directLayout',
+      'fileHandle',
+      'fileName',
+      'id',
+      'owned',
+      'url',
+      'writeMode',
+    ])
+    // 不建任何东西：没有碰过任何目录，目标文件这时还不存在（内容到第一次提交才写进去）
+    assert.deepEqual(h.pickers.directoryCalls, [])
+    assert.deepEqual(h.pickers.fileCalls, [])
+    assert.equal(file.exists, false)
+    assert.deepEqual(
+      h.timeline.filter((entry) => entry.includes('Directory')),
+      [],
+    )
+  })
+
+  test("save-as with nothing passed is single-file direct writing; an explicit 'direct' is accepted too", async () => {
+    // TC-161：另存为拿不到目录句柄。第一批的临时规则（按缓冲写盘发出、显式 'direct' 报错）已经不在了
+    const h = createHarness({ writeMode: undefined })
+    const picked = newFile(h)
+    h.pickers.file = picked.handle
+    await h.manager.start(saveFileTask())
+    const bySaveAs = startMessages(h)[0].task
+    assert.deepEqual(
+      [
+        bySaveAs.writeMode,
+        bySaveAs.directLayout,
+        bySaveAs.fileHandle,
+        bySaveAs.owned,
+      ],
+      ['direct', 'single-file', picked.handle, true],
+    )
     assert.deepEqual(
       ['directLayout', 'directoryHandle', 'partsName'].map(
-        (key) => key in byHandle,
+        (key) => key in bySaveAs,
       ),
-      [false, false, false],
+      [true, false, false],
+    )
+    // 选择器照常弹，带建议的文件名；不建任何东西
+    assert.deepEqual(h.pickers.fileCalls, [[{ suggestedName: 'demo.bin' }]])
+    assert.equal(picked.exists, false)
+    assert.deepEqual(
+      h.timeline.filter((entry) => entry.includes('Directory')),
+      [],
     )
     h.worker().event('completed', { id: 'task-1', task: TASK })
-    // 另存为：选择器照常弹，任务按缓冲写盘发出
+
+    // 显式要求 'direct'：不再是 ERR_INVALID_TASK，同样是单文件直写
     h.pickers.file = newFile(h).handle
-    await h.manager.start(saveFileTask({ id: 'task-2' }))
-    const bySaveAs = startMessages(h)[1].task
+    await h.manager.start(saveFileTask({ id: 'task-2', writeMode: 'direct' }))
+    const explicit = startMessages(h)[1].task
     assert.deepEqual(
-      [bySaveAs.writeMode, 'directLayout' in bySaveAs],
-      ['buffered', false],
+      [explicit.writeMode, explicit.directLayout],
+      ['direct', 'single-file'],
     )
-    assert.equal(h.pickers.fileCalls.length, 1)
-    h.worker().event('completed', { id: 'task-2', task: TASK })
-
-    // 显式要求 'direct' 而拿不到目录句柄：ERR_INVALID_TASK，不发消息
-    const refused = await expectDownloadError(
-      h.manager.start(
-        newTask(newFile(h), { id: 'task-3', writeMode: 'direct' }),
-      ),
-      'ERR_INVALID_TASK',
-    )
-    assert.match(refused.message, /directoryHandle/)
-    // 另存为的任务也一样（此时选择器已经弹过了）
-    await expectDownloadError(
-      h.manager.start(saveFileTask({ id: 'task-4', writeMode: 'direct' })),
-      'ERR_INVALID_TASK',
-    )
+    assert.equal(h.pickers.fileCalls.length, 2)
     assert.equal(startMessages(h).length, 2)
+  })
 
-    // 管理器选项显式写成 'direct' 不算任务「显式要求」：照旧回退
-    const explicit = createHarness({ writeMode: 'direct' })
-    await explicit.manager.start(newTask(newFile(explicit)))
-    assert.equal(startMessages(explicit)[0].task.writeMode, 'buffered')
+  test("without a directory handle the manager option and the task decide the same way: 'buffered' stays buffered, 'direct' is single-file", async () => {
+    // 管理器选项与任务覆盖（方案 3.6），拿不到目录句柄的形状
+    const forced = createHarness({ writeMode: 'buffered' })
+    await forced.manager.start(
+      newTask(newFile(forced), { writeMode: 'direct' }),
+    )
+    const overridden = startMessages(forced)[0].task
+    assert.deepEqual(
+      [overridden.writeMode, overridden.directLayout],
+      ['direct', 'single-file'],
+    )
+
+    const h = createHarness({ writeMode: undefined })
+    await h.manager.start(newTask(newFile(h), { writeMode: 'buffered' }))
+    const buffered = startMessages(h)[0].task
+    assert.deepEqual(
+      [
+        buffered.writeMode,
+        'directLayout' in buffered,
+        'directoryHandle' in buffered,
+        'partsName' in buffered,
+      ],
+      ['buffered', false, false, false],
+    )
+
+    // 管理器选项显式写成 'direct'：与不传一样是单文件直写
+    const direct = createHarness({ writeMode: 'direct' })
+    const quiet = newFile(direct)
+    await direct.manager.start(newTask(quiet))
+    assert.deepEqual(
+      [startMessages(direct)[0].task.directLayout, quiet.exists],
+      ['single-file', false],
+    )
+  })
+
+  test('commitIntervalBytes reaches the worker as given, through the task and through manager.defaults', async () => {
+    // TC-184：管理器只校验、不替使用方填默认值
+    const h = createHarness({
+      writeMode: undefined,
+      defaults: { commitIntervalBytes: 4096 },
+    })
+    const file = newFile(h)
+    await h.manager.start(newTask(file, { commitIntervalBytes: 2048 }))
+    h.worker().event('completed', { id: 'task-1', task: TASK })
+    // 任务不带：消息里没有这个键，`defaults` 原样
+    await h.manager.start(newTask(file, { id: 'task-2' }))
+    const [first, second] = startMessages(h)
+    assert.deepEqual(
+      [first.task.commitIntervalBytes, first.defaults],
+      [2048, { commitIntervalBytes: 4096 }],
+    )
+    assert.deepEqual(
+      ['commitIntervalBytes' in second.task, second.defaults],
+      [false, { commitIntervalBytes: 4096 }],
+    )
+    // 任务里带了非法值：ERR_INVALID_TASK，不发消息
+    for (const value of [0, -1, 1.5, 'x']) {
+      const error = await expectDownloadError(
+        h.manager.start(
+          newTask(file, { id: 'task-3', commitIntervalBytes: value }),
+        ),
+        'ERR_INVALID_TASK',
+      )
+      assert.match(error.message, /commitIntervalBytes/)
+    }
+    assert.equal(startMessages(h).length, 2)
+    // `manager.defaults` 里带了非法值：同样在 start() 一开始被拦下
+    const broken = createHarness({ defaults: { commitIntervalBytes: 0 } })
+    await expectDownloadError(
+      broken.manager.start(newTask(newFile(broken))),
+      'ERR_INVALID_TASK',
+    )
+    assert.equal(startMessages(broken).length, 0)
   })
 
   test('with a record nothing is decided again: the writeMode of the caller goes as given, nothing else is added', async () => {
@@ -4196,6 +4307,9 @@ function content30() {
  * 每个 manager 的 `createWorker` 给它一个 `createInProcessWorker`，也就是一个真实的 core；
  * 它们共用同一个 store 与同一组锁，是「同一个页面里的几个 manager」的等价物。
  *
+ * `writeMode` 缺省是 `'buffered'`，与 `createHarness()` 同一个约定：第一期的联调用例守的是缓冲写盘的行为不变
+ * （架构 5.3），而库的缺省是 `'direct'`。直接写盘的用例显式传 `writeMode`；要测库自己的缺省时传 `writeMode: undefined`。
+ *
  * @param {{ locks?: boolean, wrapStore?: (store: import('../src/types.js').Store) => import('../src/types.js').Store }} [options]
  *   `locks` 为假时 core 没有 Web Locks。`wrapStore` 给了时，交给 core 的是它包过一层的 store，用来按条件弄坏某个方法；
  *   `memory` 仍是原来那一个，断言照旧读它
@@ -4234,6 +4348,7 @@ function createIntegration(options = {}) {
         clearTimeout: clock.clearTimer,
         crypto: FAKE_CRYPTO,
       },
+      writeMode: 'buffered',
       ...managerOptions,
     })
 
@@ -4960,7 +5075,7 @@ describe('manager × real core, in process', () => {
   })
 })
 
-/* -------------- T5（第二期）：写入方式经真实 core 的联调 -------------- */
+/* -------------- T5、T9（第二期）：写入方式经真实 core 的联调 -------------- */
 
 describe('manager × real core, in process · writing modes', () => {
   /** 一条目录模式的任务：`demo.bin`，30 MiB，10 MiB 一片 */
@@ -4981,6 +5096,7 @@ describe('manager × real core, in process · writing modes', () => {
     const { server } = h.serve(content)
     const dir = /** @type {any} */ (createFakeDirectory())
     const manager = h.createManager({
+      writeMode: undefined,
       pickDirectory: () => Promise.resolve(dir.handle),
     })
     const events = collect(manager)
@@ -5064,6 +5180,7 @@ describe('manager × real core, in process · writing modes', () => {
     })
     const dir = /** @type {any} */ (createFakeDirectory())
     const manager = h.createManager({
+      writeMode: undefined,
       pickDirectory: () => Promise.resolve(dir.handle),
     })
     const events = collect(manager)
@@ -5161,6 +5278,7 @@ describe('manager × real core, in process · writing modes', () => {
     h.serve(content, { stallStarts: [0] })
     const dir = /** @type {any} */ (createFakeDirectory())
     const manager = h.createManager({
+      writeMode: undefined,
       pickDirectory: () => Promise.resolve(dir.handle),
     })
     const events = collect(manager)
@@ -5204,5 +5322,131 @@ describe('manager × real core, in process · writing modes', () => {
     assertSameBytes(dir.file('demo.bin').content, content)
     assert.equal(dir.directories.size, 0)
     assert.ok(h.memory.putChunksBytes > 0)
+  })
+  test('a task that only gives a fileHandle runs from start to completed as single-file direct writing', async () => {
+    // TC-183
+    const h = createIntegration()
+    const content = content30()
+    const { server } = h.serve(content)
+    const file = /** @type {any} */ (createFakeFile({ exists: false }))
+    const manager = h.createManager({ writeMode: undefined })
+    const events = collect(manager)
+    const first = await manager.start(
+      newTask(file, { fileSize: content.byteLength, chunkSize: CHUNK }),
+    )
+    assert.deepEqual(
+      [first.writeMode, first.directLayout, first.assembled, first.savedSize],
+      ['direct', 'single-file', false, 0],
+    )
+    const started = events.of('started')[0]
+    assert.deepEqual(
+      [started.task.writeMode, started.task.directLayout],
+      ['direct', 'single-file'],
+    )
+    // 发给 Worker 的 start 消息：带写入方式与落盘机制，不带目录句柄与分块目录的名字
+    const { task: sent } = startMessagesOf(h)[0]
+    assert.deepEqual(
+      [
+        sent.writeMode,
+        sent.directLayout,
+        'directoryHandle' in sent,
+        'partsName' in sent,
+      ],
+      ['direct', 'single-file', false, false],
+    )
+
+    const completed = await until(h.clock, () => events.of('completed')[0])
+    const { task } = completed
+    assert.deepEqual(
+      [
+        task.writeMode,
+        task.directLayout,
+        task.assembled,
+        task.loaded,
+        task.savedSize,
+        task.mergedSize,
+        task.bufferedSize,
+      ],
+      [
+        'direct',
+        'single-file',
+        false,
+        content.byteLength,
+        content.byteLength,
+        content.byteLength,
+        0,
+      ],
+    )
+    // chunks 表自始至终没有分片
+    assert.deepEqual(h.memory.chunkStarts('task-1'), [])
+    assert.equal(h.memory.putChunksBytes, 0)
+    // 目标文件内容正确，记录删掉，没有留下打开的流；没有分块目录可删
+    assertSameBytes(file.content, content)
+    assert.equal(file.openStreams, 0)
+    assert.equal(h.memory.task('task-1'), undefined)
+    assert.deepEqual(await manager.listTasks(), [])
+    assert.deepEqual(terminalsOf(events), [['completed', 'task-1']])
+    assert.deepEqual(rangesOf(server), [
+      [0, CHUNK - 1],
+      [CHUNK, 2 * CHUNK - 1],
+      [2 * CHUNK, 3 * CHUNK - 1],
+    ])
+  })
+
+  test('a save-as task runs from start to completed as single-file direct writing too', async () => {
+    // TC-161 的联调：文件句柄来自另存为的选择器，同样拿不到目录句柄
+    const h = createIntegration()
+    const content = content30()
+    h.serve(content)
+    const file = /** @type {any} */ (createFakeFile({ exists: false }))
+    /** @type {any[][]} 另存为选择器收到的每一次调用 */
+    const pickerCalls = []
+    const manager = h.createManager({
+      writeMode: undefined,
+      env: {
+        ...fullEnv(),
+        showSaveFilePicker: (/** @type {any} */ options) => {
+          pickerCalls.push([options])
+          return file.handle
+        },
+        setTimeout: h.clock.setTimer,
+        clearTimeout: h.clock.clearTimer,
+        crypto: FAKE_CRYPTO,
+      },
+    })
+    const events = collect(manager)
+    const first = await manager.start({
+      id: 'task-1',
+      url: URL_,
+      fileName: 'demo.bin',
+      fileSize: content.byteLength,
+      chunkSize: CHUNK,
+      pickerMode: 'save-file',
+    })
+    assert.deepEqual(
+      [first.writeMode, first.directLayout, first.assembled],
+      ['direct', 'single-file', false],
+    )
+    // 选择器弹了一次，带建议的文件名；文件这时还不存在，内容将是本库写出来的，所以 owned 是真
+    assert.deepEqual(pickerCalls, [[{ suggestedName: 'demo.bin' }]])
+    assert.deepEqual(
+      [startMessagesOf(h)[0].task.owned, file.exists],
+      [true, false],
+    )
+    const completed = await until(h.clock, () => events.of('completed')[0])
+    assert.deepEqual(
+      [
+        completed.task.writeMode,
+        completed.task.directLayout,
+        completed.task.savedSize,
+        completed.task.mergedSize,
+      ],
+      ['direct', 'single-file', content.byteLength, content.byteLength],
+    )
+    assert.deepEqual(h.memory.chunkStarts('task-1'), [])
+    assertSameBytes(file.content, content)
+    assert.equal(file.openStreams, 0)
+    assert.deepEqual(await manager.listTasks(), [])
+    assert.deepEqual(terminalsOf(events), [['completed', 'task-1']])
   })
 })

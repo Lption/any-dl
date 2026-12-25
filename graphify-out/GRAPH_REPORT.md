@@ -1,17 +1,17 @@
 # Graph Report - large-file-download-in-web  (2026-12-25)
 
 ## Corpus Check
-- 53 files · ~140,410 words
+- 53 files · ~141,185 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 4 file(s) not represented in the graph (top: (none) 4)
 
 ## Summary
-- 779 nodes · 1903 edges · 32 communities (31 shown, 1 thin omitted)
+- 779 nodes · 1902 edges · 32 communities (31 shown, 1 thin omitted)
 - Extraction: 97% EXTRACTED · 3% INFERRED · 0% AMBIGUOUS · INFERRED: 55 edges (avg confidence: 0.85)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `1328e5c0`
+- Built from commit: `a2242647`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -57,9 +57,9 @@
 5. `createFakeClock()` - 26 edges
 6. `createCore()` - 23 edges
 7. `createChunkedSink()` - 23 edges
-8. `start()` - 20 edges
-9. `fileError()` - 20 edges
-10. `boot()` - 19 edges
+8. `fileError()` - 20 edges
+9. `boot()` - 19 edges
+10. `start()` - 19 edges
 
 ## Surprising Connections (you probably didn't know these)
 - `pickDirectory()` --calls--> `DownloadError`  [EXTRACTED]
@@ -79,7 +79,7 @@
 ## Communities (32 total, 1 thin omitted)
 
 ### Community 0 - "DownloadError"
-Cohesion: 0.08
+Cohesion: 0.07
 Nodes (73): CONSTANTS, DEFAULTS, resolveRunOptions(), show(), createEmitter(), DownloadError, ERROR_CODES, isDownloadError() (+65 more)
 
 ### Community 1 - "example-server.test.js"
@@ -217,7 +217,7 @@ _Questions this graph is uniquely positioned to answer:_
 - **What connects `RFC-9110`, `RFC-9110`, `RFC-9110` to the rest of the system?**
   _3 weakly-connected nodes found - possible missing edges._
 - **Should `DownloadError` be split into smaller, more focused modules?**
-  _Cohesion score 0.07523939808481532 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.07496580027359781 - nodes in this community are weakly interconnected._
 - **Why does `fake-indexeddb` connect `devDependencies` to `storage.test.js`, `package.json`?**
   _High betweenness centrality (0.089) - this node is a cross-community bridge._
 - **Are the 18 inferred relationships involving `pageBridge()` (e.g. with `armPauseWhenFull()` and `damageParts()`) actually correct?**

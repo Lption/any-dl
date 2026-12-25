@@ -135,9 +135,11 @@ export function downloadUrl(base, fileName, search) {
 }
 
 /**
- * 页面给 manager 的默认参数：阈值 300 MiB、停滞预算 10 秒，便于在 1.2 GiB 的文件上观察多次合并与停滞暂停。
- * 地址栏上的 `maxStallMs`、`idleTimeoutMs`（毫秒）与 `chunkSize`（字节）覆盖它们；写了但不是正整数的值忽略，并给出提醒。
- * `chunkSize` 是给自动化检查用的：把分片改成 5 MiB，200 MiB 的文件才有足够多的批，可以在中途暂停、刷新、取消。
+ * 页面给 manager 的默认参数：合并阈值 300 MiB、单文件直写的提交间隔 300 MiB、停滞预算 10 秒，便于在 1.2 GiB 的文件上
+ * 观察多次合并、多次提交与停滞暂停。地址栏上的 `maxStallMs`、`idleTimeoutMs`（毫秒）与 `chunkSize`、`commitIntervalBytes`
+ * （字节）覆盖它们；写了但不是正整数的值忽略，并给出提醒。
+ * `chunkSize` 与 `commitIntervalBytes` 是给自动化检查用的：把分片改成 5 MiB，200 MiB 的文件才有足够多的批，可以在中途
+ * 暂停、刷新、取消；提交间隔调小，另存为的下载才看得到多次提交。
  *
  * @param {string} search
  * @returns {{ defaults: RunOptionDefaults, warnings: string[] }}
@@ -164,6 +166,7 @@ export function pageDefaults(search) {
   /** @type {RunOptionDefaults} */
   const defaults = {
     mergeThresholdBytes: 300 * MiB,
+    commitIntervalBytes: positiveInteger('commitIntervalBytes', 300 * MiB),
     maxStallMs: positiveInteger('maxStallMs', 10 * 1000),
   }
   const idleTimeoutMs = positiveInteger('idleTimeoutMs', undefined)

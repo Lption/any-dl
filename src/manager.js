@@ -1039,7 +1039,8 @@ export function createDownloadManager(options) {
    *
    * 写入方式（方案 3.6）：有记录时由记录决定，使用方给的 `writeMode` 原样下发，Worker 拿它核对是否与记录一致；
    * 没有记录时 `requested = task.writeMode ?? 管理器选项 ?? 'direct'`，`'buffered'` 就是缓冲写盘，
-   * `'direct'` 按拿不拿得到目录句柄定落盘机制——拿得到是分块直写，分块目录在目标文件之后、发消息之前建出来。
+   * `'direct'` 按拿不拿得到目录句柄定落盘机制——拿得到是分块直写，分块目录在目标文件之后、发消息之前建出来；
+   * 拿不到（另存为、只给 `fileHandle`）是单文件直写，不建任何东西。
    *
    * @param {DownloadTask} task
    * @param {{ requireRecord?: boolean }} [control] `requireRecord`：没有记录时以 `ERR_TASK_NOT_FOUND` 结束（`resume()` 用）
@@ -1086,8 +1087,6 @@ export function createDownloadManager(options) {
       const sent = { ...task, fileHandle, owned }
       if (stored === null) {
         const requested = task.writeMode ?? writeMode
-        /** @type {WriteMode} */
-        let mode = requested
         /** @type {DirectLayout | undefined} */
         let directLayout
         if (requested === 'direct') {
@@ -1111,19 +1110,14 @@ export function createDownloadManager(options) {
             context.partsDirectory = directoryHandle
             context.partsName = partsName
           } else {
-            // TEMP(first batch)：单文件直写的写入端还没有。拿不到目录句柄时，显式要求 'direct' 的任务
-            // 报错，沿用默认的任务先按缓冲写盘发出
-            if (task.writeMode === 'direct') {
-              throw invalidTask(
-                "Direct writing needs directoryHandle, the directory the target file lives in; pass writeMode: 'buffered' to buffer instead",
-              )
-            }
-            mode = 'buffered'
+            // 拿不到目录句柄（另存为、只给 fileHandle）：所有字节写进目标文件这一个文件，不建任何东西
+            directLayout = 'single-file'
           }
         }
-        sent.writeMode = mode
-        if (directLayout !== undefined) {
-          sent.directLayout = directLayout
+        sent.writeMode = requested
+        if (directLayout !== undefined) sent.directLayout = directLayout
+        // 目录句柄与分块目录的名字只有新建的分块直写任务带
+        if (context.partsName !== null) {
           sent.directoryHandle = directoryHandle
           sent.partsName = context.partsName
         }

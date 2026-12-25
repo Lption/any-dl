@@ -2915,8 +2915,8 @@ function requestedRanges(requests) {
  * 场景表，数组顺序即编号。
  *
  * 目录模式的任务按页面的默认走分块直写，断言 `task.writeMode === 'direct'`、`task.directLayout === 'chunked'`；
- * BH-6 是同一套流程勾上「用缓冲写盘」的版本。另存为的任务在单文件直写的写入端到来之前（T10）按第一批的临时规则
- * （T5）走缓冲写盘，所以 BH-7 第一遍、BH-14 另存为那一遍不断言写入方式，由 T10 补上 `'direct'` / `'single-file'`。
+ * BH-6 是同一套流程勾上「用缓冲写盘」的版本。另存为的任务拿不到目录句柄，走单文件直写；BH-7 第一遍、BH-14 另存为
+ * 那一遍此时不断言写入方式，由 T10 补上 `'direct'` / `'single-file'`。
  * BH-2 此时有前两遍（默认、勾「用缓冲写盘」），第三遍（勾「另存为」的单文件直写）与 BH-15 至 BH-18 由 T10 加。
  */
 export const SCENARIOS = /** @type {Scenario[]} */ (
@@ -3190,8 +3190,7 @@ export const SCENARIOS = /** @type {Scenario[]} */ (
         const name = 'demo-10MiB.bin'
         await h.begin()
         await h.page.setCheckbox('opt-save-as', true)
-        // 第一遍：只勾「另存为」。它此时按第一批的临时规则走缓冲写盘（T5），写入方式的断言
-        // （'direct' / 'single-file'）由 T10 补
+        // 第一遍：只勾「另存为」，是单文件直写。写入方式的断言（'direct' / 'single-file'）由 T10 补
         await startDownload(h, name)
         const firstEnding = await waitEnding(h, name)
         expectEqual(
@@ -3557,7 +3556,7 @@ export const SCENARIOS = /** @type {Scenario[]} */ (
       async run(h) {
         const name = 'demo-0MiB.bin'
         await h.begin()
-        // 另存为那一遍此时按第一批的临时规则走缓冲写盘（T5）：两种落盘机制的写入方式断言由 T10 补
+        // 目录模式那一遍是分块直写，另存为那一遍是单文件直写：写入方式的断言由 T10 补
         for (const saveAs of [false, true]) {
           const kind = saveAs ? 'save-as' : 'directory'
           await h.page.setCheckbox('opt-save-as', saveAs)
