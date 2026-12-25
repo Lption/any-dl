@@ -430,6 +430,7 @@ describe('defaults', () => {
     'retryDelayMs',
     'idleTimeoutMs',
     'mergeThresholdBytes',
+    'commitIntervalBytes',
     'maxStallMs',
   ]
   const RUN_DEFAULTS = {
@@ -439,6 +440,7 @@ describe('defaults', () => {
     retryDelayMs: 1000,
     idleTimeoutMs: 30000,
     mergeThresholdBytes: 1073741824,
+    commitIntervalBytes: 1073741824,
     maxStallMs: 300000,
   }
 
@@ -494,7 +496,7 @@ describe('defaults', () => {
     assert.equal(resolved.parallel, DEFAULTS.parallel)
   })
 
-  it('reads only the seven run options and ignores everything else', () => {
+  it('reads only the eight run options and ignores everything else', () => {
     // 主线程就是这样调用的：把整个 task 传进来，只取其中的运行参数
     /** @type {import('../src/types.js').DownloadTask} */
     const task = {
@@ -545,6 +547,39 @@ describe('defaults', () => {
       )
       assert.ok(error.message.includes(key), error.message)
     }
+  })
+
+  // TC-031
+  it('validates commitIntervalBytes like every run option that must be a positive integer', () => {
+    for (const value of [0, -1, 1.5, 'x', NaN]) {
+      const error = catchDownloadError(
+        () =>
+          resolveRunOptions(
+            /** @type {any} */ ({ commitIntervalBytes: value }),
+          ),
+        'ERR_INVALID_TASK',
+      )
+      assert.equal(
+        error.message,
+        `commitIntervalBytes must be a positive integer, got ${typeof value === 'string' ? JSON.stringify(value) : String(value)}`,
+      )
+    }
+    // 正整数照常通过；合并顺序同别的运行参数：任务传入 > defaults > DEFAULTS
+    assert.equal(
+      resolveRunOptions(
+        { commitIntervalBytes: 4096 },
+        { commitIntervalBytes: 2048 },
+      ).commitIntervalBytes,
+      4096,
+    )
+    assert.equal(
+      resolveRunOptions({}, { commitIntervalBytes: 2048 }).commitIntervalBytes,
+      2048,
+    )
+    assert.equal(
+      resolveRunOptions().commitIntervalBytes,
+      DEFAULTS.commitIntervalBytes,
+    )
   })
 
   it('also validates values that come from defaults', () => {

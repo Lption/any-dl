@@ -43,6 +43,8 @@ export {}
  * @property {number} [retryDelayMs] 区间内首次重试前等待的毫秒数，默认 1000；之后指数增长，上限 30 s
  * @property {number} [idleTimeoutMs] 一个请求多久没有任何字节到达就放弃这次尝试，默认 30000
  * @property {number} [mergeThresholdBytes] 已缓冲达到多少字节就在批末合并写盘，默认 1 GiB
+ * @property {number} [commitIntervalBytes] 单文件直写的提交间隔（字节）：未提交的字节达到多少就在批末提交，默认 1 GiB。
+ *   只影响这一次运行，不进记录，续传时可以改
  * @property {number} [maxStallMs] 一个任务多久没有任何进展就暂停，默认 5 分钟
  * @property {WriteMode} [writeMode] 新建任务的写入方式，覆盖管理器的同名选项。有记录时不用；给了就必须与记录一致
  */
@@ -123,7 +125,7 @@ export {}
 /* -------------------------- 运行参数与 Worker 内部类型 -------------------------- */
 
 /**
- * 一次运行用到的 7 个运行参数，全部已填好默认值。`requestTimeoutMs` 是 manager 选项，不在此列。
+ * 一次运行用到的 8 个运行参数，全部已填好默认值。`requestTimeoutMs` 是 manager 选项，不在此列。
  *
  * @typedef {object} RunOptions
  * @property {number} chunkSize
@@ -132,17 +134,18 @@ export {}
  * @property {number} retryDelayMs
  * @property {number} idleTimeoutMs
  * @property {number} mergeThresholdBytes
+ * @property {number} commitIntervalBytes 单文件直写的提交间隔（字节）
  * @property {number} maxStallMs
  */
 
 /**
- * 运行参数的默认值，即 `manager.defaults`：7 个运行参数里给了哪些就算哪些。
+ * 运行参数的默认值，即 `manager.defaults`：8 个运行参数里给了哪些就算哪些。
  *
  * @typedef {Partial<RunOptions>} RunOptionDefaults
  */
 
 /**
- * 一次运行里注入的依赖和回调，即 `RunContext` 里 7 个运行参数之外的部分。
+ * 一次运行里注入的依赖和回调，即 `RunContext` 里 8 个运行参数之外的部分。
  * 时钟、等待、定时器都以参数注入，测试里换成假的。
  *
  * @typedef {object} RunDeps
@@ -343,7 +346,7 @@ export {}
 /**
  * `start` 命令里的 `task`：使用方的原始字段，加上 manager 算出的 `fileHandle` 与 `owned`，
  * 以及分块直写需要的 `directLayout`、`directoryHandle`、`partsName`（由 manager 按任务拿不拿得到目录句柄定，
- * 只读）。7 个运行参数保持使用方给的原始值，没传的键不存在。
+ * 只读）。8 个运行参数保持使用方给的原始值，没传的键不存在。
  *
  * @typedef {DownloadTask & {
  *   fileHandle: FileSystemFileHandle,

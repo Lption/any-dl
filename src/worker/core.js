@@ -17,6 +17,7 @@ import { pendingRanges, coveredSize } from './ranges.js'
 import { downloadChunk } from './chunk.js'
 import { flush, removeTargetFile, sizeOnDisk } from './merge.js'
 import { createChunkedSink, removePartsDirectory } from './direct-chunked.js'
+import { createSingleFileSink } from './direct-single.js'
 
 /** @typedef {import('../types.js').BatchResult} BatchResult */
 /** @typedef {import('../types.js').ByteRange} ByteRange */
@@ -325,7 +326,7 @@ async function sizeMatches(record) {
  * @throws {DownloadError}
  */
 export async function prepare(store, task, { defaults, now }) {
-  // 非法的运行参数在这里就拦下。它只读取 7 个运行参数的键，整个 task 传进去无妨
+  // 非法的运行参数在这里就拦下。它只读取 8 个运行参数的键，整个 task 传进去无妨
   const runOptions = resolveRunOptions(task, defaults)
   if (
     task.fileSize != null &&
@@ -1171,7 +1172,7 @@ async function drive(record, ctx, signal) {
 function createSink(record, ctx) {
   if (record.writeMode !== 'direct') return createBufferedSink(record, ctx)
   if (record.directLayout === 'chunked') return createChunkedSink(record, ctx)
-  return createSingleFilePlaceholder()
+  return createSingleFileSink(record, ctx)
 }
 
 /**
@@ -1229,38 +1230,6 @@ function createBufferedSink(record, ctx) {
     settle: async () => null,
     // `classify()` 对缓冲写盘走第一期那段重置代码，不会调到这里
     reset: async () => {},
-    failure: null,
-  }
-}
-
-/**
- * TEMP(first batch)：单文件直写的写入端到 T8 才有（`createSingleFileSink`），而 `prepare()` 已经接受
- * `'single-file'`。这里给一个占位：`open()` 以 `ERR_STORAGE` 拒绝，运行在 `drive()` 的开头就以 `paused` 结束，
- * 记录原样留着（使用方看到的是「记录暂不可用」）；`settle()` 返回 `null`，其余钩子不会被调到。
- *
- * @returns {Sink}
- */
-function createSingleFilePlaceholder() {
-  /** 不会被调到的五个钩子：调到了说明状态机走过了 `open()` */
-  const unreachable = async () => {
-    throw new DownloadError(
-      'ERR_WORKER',
-      'The placeholder sink for single-file direct writing was driven past open()',
-    )
-  }
-  return {
-    open: async () => {
-      throw new DownloadError(
-        'ERR_STORAGE',
-        'single-file direct writing is not available yet',
-      )
-    },
-    beforeBatch: unreachable,
-    accept: unreachable,
-    afterBatch: unreachable,
-    finalize: unreachable,
-    settle: async () => null,
-    reset: unreachable,
     failure: null,
   }
 }

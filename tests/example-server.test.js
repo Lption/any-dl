@@ -1160,7 +1160,7 @@ describe('example page (the half of main.js that does not touch the DOM)', () =>
       defaults: { mergeThresholdBytes: 300 * MiB, maxStallMs: 10 * 1000 },
       warnings: [],
     })
-    // 其余 5 个运行参数由库填上它的默认值（`requestTimeoutMs` 是 manager 选项，不在运行参数里）
+    // 其余 6 个运行参数由库填上它的默认值（`requestTimeoutMs` 是 manager 选项，不在运行参数里）
     assert.deepEqual(resolveRunOptions({}, pageDefaults('').defaults), {
       chunkSize: DEFAULTS.chunkSize,
       parallel: DEFAULTS.parallel,
@@ -1168,6 +1168,7 @@ describe('example page (the half of main.js that does not touch the DOM)', () =>
       retryDelayMs: DEFAULTS.retryDelayMs,
       idleTimeoutMs: DEFAULTS.idleTimeoutMs,
       mergeThresholdBytes: 300 * MiB,
+      commitIntervalBytes: DEFAULTS.commitIntervalBytes,
       maxStallMs: 10 * 1000,
     })
   })

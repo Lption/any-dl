@@ -3,7 +3,7 @@
 由 Graphify 0.9.131 的代码图谱生成，不要手工修改；图谱更新后重新生成。
 行号是符号定义所在的行。它是线索，事实以代码为准。
 
-## 文件一览（54 个文件，679 个符号）
+## 文件一览（56 个文件，700 个符号）
 
 每个文件一行：路径和符号数、最前面的几个符号、它在仓库内的依赖（导入、被导入、使用方）。
 
@@ -25,34 +25,36 @@
 - `scripts/check-worker-bundle.mjs`（9） ｜ WORKER_MARKERS、CheckError、CheckError.constructor()、listFiles()、toDistPath()、fakeIndexedDbUrl()、probeWorkerChunk()、checkWorkerBundle()、… ｜ 导入：`node:worker_threads` ｜ 被导入：`tests/check-worker-bundle.test.js`
 - `src/defaults.js`（4） ｜ DEFAULTS、CONSTANTS、show()、resolveRunOptions() ｜ 导入：`src/errors.js`、`src/types.js` ｜ 被导入：`examples/vanilla/server.mjs`、`scripts/check-browser.mjs`、`src/manager.js`、`src/worker/chunk.js`、`src/worker/core.js`、`src/worker/direct-chunked.js` 等 16 个 ｜ 使用方：`src/manager.js`、`src/worker/core.js`
 - `src/emitter.js`（1） ｜ createEmitter() ｜ 导入：`src/types.js` ｜ 被导入：`src/manager.js`、`tests/protocol.test.js` ｜ 使用方：`src/manager.js`
-- `src/errors.js`（7） ｜ MESSAGES、ERROR_CODES、DownloadError、DownloadError.constructor()、isDownloadError()、toDownloadError()、ignore() ｜ 被导入：`examples/vanilla/main.js`、`src/defaults.js`、`src/index.js`、`src/manager.js`、`src/protocol.js`、`src/types.js` 等 26 个 ｜ 使用方：`examples/vanilla/main.js`、`src/defaults.js`、`src/manager.js`、`src/protocol.js`、`src/worker/chunk.js`、`src/worker/core.js` 等 11 个
+- `src/errors.js`（7） ｜ MESSAGES、ERROR_CODES、DownloadError、DownloadError.constructor()、isDownloadError()、toDownloadError()、ignore() ｜ 被导入：`examples/vanilla/main.js`、`src/defaults.js`、`src/index.js`、`src/manager.js`、`src/protocol.js`、`src/types.js` 等 27 个 ｜ 使用方：`examples/vanilla/main.js`、`src/defaults.js`、`src/manager.js`、`src/protocol.js`、`src/worker/chunk.js`、`src/worker/core.js` 等 12 个
 - `src/index.js`（1） ｜ src/index.js ｜ 导入：`src/errors.js`、`src/manager.js` ｜ 被导入：`examples/vanilla/main.js`
 - `src/manager.js`（54） ｜ CREDENTIALS、isSupported()、isObject()、isNonEmptyString()、errorName()、invalidTask()、validateTaskInput()、validateFileName()、… ｜ 导入：`src/defaults.js`、`src/emitter.js`、`src/errors.js`、`src/protocol.js`、`src/types.js` ｜ 被导入：`examples/vanilla/main.js`、`src/index.js`、`tests/manager.test.js` ｜ 使用方：`examples/vanilla/main.js`、`tests/manager.test.js`
 - `src/protocol.js`（8） ｜ COMMANDS、WORKER_EVENTS、TERMINAL_EVENTS、isCommand()、isSerializedError()、serializeError()、deserializeError()、createRequestTracker() ｜ 导入：`src/errors.js`、`src/types.js` ｜ 被导入：`src/manager.js`、`src/worker/core.js`、`src/worker/index.js`、`tests/helpers/fake-worker.js`、`tests/protocol.test.js`、`tests/readme.test.js` ｜ 使用方：`src/manager.js`、`src/worker/core.js`、`src/worker/index.js`、`tests/helpers/fake-worker.js`、`tests/protocol.test.js`
-- `src/types.js`（0） ｜  ｜ 导入：`src/errors.js` ｜ 被导入：`examples/vanilla/main.js`、`src/defaults.js`、`src/emitter.js`、`src/manager.js`、`src/protocol.js`、`src/worker/chunk.js` 等 23 个
+- `src/types.js`（0） ｜  ｜ 导入：`src/errors.js` ｜ 被导入：`examples/vanilla/main.js`、`src/defaults.js`、`src/emitter.js`、`src/manager.js`、`src/protocol.js`、`src/worker/chunk.js` 等 25 个
 - `src/worker/chunk.js`（11） ｜ parseContentRange()、isRetryableStatus()、readBodyLimited()、isRetryable()、discard()、readPartial()、readWhole()、readUnsatisfiable()、… ｜ 导入：`src/defaults.js`、`src/errors.js`、`src/types.js` ｜ 被导入：`src/worker/core.js`、`tests/chunk.test.js`、`tests/dependencies.test.js` ｜ 使用方：`src/worker/core.js`
-- `src/worker/core.js`（37） ｜ BATCH_ABORTING、ERROR_TERMINAL、DIRECT_ABORTING、PostingError、PostingError.constructor()、realSleep()、bufferedSize()、withinBounds()、… ｜ 导入：`src/defaults.js`、`src/errors.js`、`src/protocol.js`、`src/types.js`、`src/worker/chunk.js`、`src/worker/direct-chunked.js` 等 8 个 ｜ 被导入：`src/worker/index.js`、`tests/core.test.js`、`tests/helpers/fake-worker.js`、`tests/worker-entry.test.js` ｜ 使用方：`src/worker/index.js`、`tests/core.test.js`、`tests/helpers/fake-worker.js`、`tests/worker-entry.test.js`
+- `src/worker/core.js`（36） ｜ BATCH_ABORTING、ERROR_TERMINAL、DIRECT_ABORTING、PostingError、PostingError.constructor()、realSleep()、bufferedSize()、withinBounds()、… ｜ 导入：`src/defaults.js`、`src/errors.js`、`src/protocol.js`、`src/types.js`、`src/worker/chunk.js`、`src/worker/direct-chunked.js` 等 9 个 ｜ 被导入：`src/worker/index.js`、`tests/core.test.js`、`tests/helpers/fake-worker.js`、`tests/worker-entry.test.js` ｜ 使用方：`src/worker/index.js`、`tests/core.test.js`、`tests/helpers/fake-worker.js`、`tests/worker-entry.test.js`
 - `src/worker/direct-chunked.js`（14） ｜ nameOf()、stopStream()、removePartsDirectory()、createChunkedSink()、persist()、partSize()、verifyParts()、streamFor()、… ｜ 导入：`src/defaults.js`、`src/errors.js`、`src/types.js`、`src/worker/direct.js`、`src/worker/merge.js`、`src/worker/ranges.js` ｜ 被导入：`src/worker/core.js`、`tests/direct-chunked.test.js` ｜ 使用方：`src/worker/core.js`、`tests/direct-chunked.test.js`
-- `src/worker/direct.js`（7） ｜ createDirectAccount()、receive()、voidSlot()、abortOpen()、fail()、commitClosed()、truncateRanges() ｜ 导入：`src/errors.js`、`src/types.js`、`src/worker/ranges.js` ｜ 被导入：`src/worker/direct-chunked.js` ｜ 使用方：`src/worker/direct-chunked.js`
+- `src/worker/direct-single.js`（8） ｜ stopStream()、createSingleFileSink()、persist()、verify()、openStream()、commit()、acceptNow()、open() ｜ 导入：`src/errors.js`、`src/types.js`、`src/worker/direct.js`、`src/worker/merge.js`、`src/worker/ranges.js` ｜ 被导入：`src/worker/core.js`、`tests/direct-single.test.js` ｜ 使用方：`src/worker/core.js`、`tests/direct-single.test.js`
+- `src/worker/direct.js`（7） ｜ createDirectAccount()、receive()、voidSlot()、abortOpen()、fail()、commitClosed()、truncateRanges() ｜ 导入：`src/errors.js`、`src/types.js`、`src/worker/ranges.js` ｜ 被导入：`src/worker/direct-chunked.js`、`src/worker/direct-single.js` ｜ 使用方：`src/worker/direct-chunked.js`、`src/worker/direct-single.js`
 - `src/worker/index.js`（3） ｜ worker/index.js、bootstrap()、install() ｜ 导入：`src/errors.js`、`src/protocol.js`、`src/worker/core.js`、`src/worker/storage.js` ｜ 被导入：`tests/worker-entry.test.js` ｜ 使用方：`tests/worker-entry.test.js`
-- `src/worker/merge.js`（6） ｜ nameOf()、fileError()、sizeOnDisk()、commit()、flush()、removeTargetFile() ｜ 导入：`src/errors.js`、`src/types.js`、`src/worker/ranges.js` ｜ 被导入：`src/worker/core.js`、`src/worker/direct-chunked.js`、`tests/direct-chunked.test.js`、`tests/merge.test.js` ｜ 使用方：`src/worker/core.js`、`src/worker/direct-chunked.js`、`tests/merge.test.js`
-- `src/worker/ranges.js`（9） ｜ coalesce()、subtractFrom()、planRanges()、subtract()、pendingRanges()、contiguousPrefix()、prefixLength()、coveredSize()、… ｜ 导入：`src/types.js` ｜ 被导入：`src/worker/core.js`、`src/worker/direct-chunked.js`、`src/worker/direct.js`、`src/worker/merge.js`、`tests/core.test.js`、`tests/direct-chunked.test.js` 等 7 个 ｜ 使用方：`src/worker/core.js`、`src/worker/direct-chunked.js`、`src/worker/direct.js`、`src/worker/merge.js`
+- `src/worker/merge.js`（6） ｜ nameOf()、fileError()、sizeOnDisk()、commit()、flush()、removeTargetFile() ｜ 导入：`src/errors.js`、`src/types.js`、`src/worker/ranges.js` ｜ 被导入：`src/worker/core.js`、`src/worker/direct-chunked.js`、`src/worker/direct-single.js`、`tests/direct-chunked.test.js`、`tests/merge.test.js` ｜ 使用方：`src/worker/core.js`、`src/worker/direct-chunked.js`、`src/worker/direct-single.js`、`tests/merge.test.js`
+- `src/worker/ranges.js`（9） ｜ coalesce()、subtractFrom()、planRanges()、subtract()、pendingRanges()、contiguousPrefix()、prefixLength()、coveredSize()、… ｜ 导入：`src/types.js` ｜ 被导入：`src/worker/core.js`、`src/worker/direct-chunked.js`、`src/worker/direct-single.js`、`src/worker/direct.js`、`src/worker/merge.js`、`tests/core.test.js` 等 9 个 ｜ 使用方：`src/worker/core.js`、`src/worker/direct-chunked.js`、`src/worker/direct-single.js`、`src/worker/direct.js`、`src/worker/merge.js`
 - `src/worker/storage.js`（7） ｜ SCOPE、describe()、storageError()、transact()、ascending()、openDatabase()、createStore() ｜ 导入：`src/defaults.js`、`src/errors.js`、`src/types.js` ｜ 被导入：`src/worker/index.js`、`tests/storage.test.js`、`tests/worker-entry.test.js` ｜ 使用方：`src/worker/index.js`、`tests/storage.test.js`、`tests/worker-entry.test.js`
 - `tests/check-browser.test.js`（6） ｜ REPO_ROOT、NODE_MAJOR、getFileHandle()、on()、entries()、close() ｜ 导入：`node:net`、`scripts/check-browser.mjs`、`src/defaults.js`、`src/errors.js`
 - `tests/check-worker-bundle.test.js`（3） ｜ entryChunk()、page()、dist() ｜ 导入：`scripts/check-worker-bundle.mjs`
 - `tests/chunk.test.js`（7） ｜ optionsFor()、setup()、serve()、partial()、requestTimes()、start()、cancel() ｜ 导入：`src/defaults.js`、`src/errors.js`、`src/worker/chunk.js`、`tests/helpers/expect.js`、`tests/helpers/fake-clock.js`、`tests/helpers/fake-fetch.js`
 - `tests/ci-workflow.test.js`（4） ｜ workflow、pkg、runSteps、actions
-- `tests/core.test.js`（35） ｜ TERMINAL、BUDGET、REPO、microtasks()、lockName()、sameBytes()、sameContent()、lengths()、… ｜ 导入：`src/defaults.js`、`src/errors.js`、`src/types.js`、`src/worker/core.js`、`src/worker/ranges.js`、`tests/helpers/expect.js` 等 11 个
+- `tests/core.test.js`（39） ｜ TERMINAL、BUDGET、REPO、microtasks()、lockName()、sameBytes()、sameContent()、lengths()、… ｜ 导入：`src/defaults.js`、`src/errors.js`、`src/types.js`、`src/worker/core.js`、`src/worker/ranges.js`、`tests/helpers/expect.js` 等 11 个
 - `tests/dependencies.test.js`（7） ｜ SRC、WORKER_LAYERS、PURE_WORKER_MODULES、isStorageOrLock()、jsFiles()、relOf()、parse() ｜ 导入：`package.json`、`src/errors.js`、`src/worker/chunk.js`
 - `tests/direct-chunked.test.js`（8） ｜ closed()、microtasks()、chunk()、bytes()、sameBytes()、callsOf()、setup()、later() ｜ 导入：`src/defaults.js`、`src/errors.js`、`src/types.js`、`src/worker/direct-chunked.js`、`src/worker/merge.js`、`src/worker/ranges.js` 等 11 个
+- `tests/direct-single.test.js`（10） ｜ closed()、microtasks()、chunk()、bytes()、sameBytes()、callsOf()、opens()、notAborted()、… ｜ 导入：`src/types.js`、`src/worker/direct-single.js`、`src/worker/ranges.js`、`tests/helpers/expect.js`、`tests/helpers/fake-clock.js`、`tests/helpers/fake-fetch.js` 等 8 个
 - `tests/example-server.test.js`（14） ｜ REPO_ROOT、EXAMPLE_DIR、AUTH、known()、liveAddress()、sha256()、pause()、within()、… ｜ 导入：`examples/vanilla/demo-content.mjs`、`examples/vanilla/main.js`、`examples/vanilla/server.mjs`、`node:http`、`node:net`、`src/defaults.js` 等 8 个
-- `tests/helpers/expect.js`（7） ｜ expectDownloadError()、catchDownloadError()、probeResponse()、track()、drive()、driveToValue()、driveToError() ｜ 导入：`src/errors.js` ｜ 被导入：`tests/chunk.test.js`、`tests/core.test.js`、`tests/direct-chunked.test.js`、`tests/manager.test.js`、`tests/merge.test.js`、`tests/protocol.test.js` 等 7 个 ｜ 使用方：`tests/manager.test.js`
-- `tests/helpers/fake-clock.js`（9） ｜ flush()、createFakeClock()、schedule()、nextDue()、now()、setTimer()、clearTimer()、sleep()、… ｜ 被导入：`tests/chunk.test.js`、`tests/core.test.js`、`tests/direct-chunked.test.js`、`tests/manager.test.js`、`tests/protocol.test.js`、`tests/worker-entry.test.js` ｜ 使用方：`tests/chunk.test.js`、`tests/core.test.js`、`tests/direct-chunked.test.js`、`tests/manager.test.js`、`tests/protocol.test.js`、`tests/worker-entry.test.js`
-- `tests/helpers/fake-fetch.js`（9） ｜ encoder、contentOf()、concat()、cut()、respond()、hang()、record()、createFakeServer()、… ｜ 被导入：`tests/chunk.test.js`、`tests/core.test.js`、`tests/direct-chunked.test.js`、`tests/manager.test.js`、`tests/merge.test.js`、`tests/worker-entry.test.js` ｜ 使用方：`tests/chunk.test.js`、`tests/core.test.js`、`tests/direct-chunked.test.js`、`tests/manager.test.js`、`tests/merge.test.js`、`tests/worker-entry.test.js`
-- `tests/helpers/fake-fs.js`（12） ｜ toBytes()、createControl()、enter()、through()、hold()、addAccess()、isAllowedName()、createFakeFile()、… ｜ 被导入：`tests/core.test.js`、`tests/direct-chunked.test.js`、`tests/manager.test.js`、`tests/merge.test.js`、`tests/worker-entry.test.js` ｜ 使用方：`tests/core.test.js`、`tests/direct-chunked.test.js`、`tests/manager.test.js`、`tests/merge.test.js`
+- `tests/helpers/expect.js`（7） ｜ expectDownloadError()、catchDownloadError()、probeResponse()、track()、drive()、driveToValue()、driveToError() ｜ 导入：`src/errors.js` ｜ 被导入：`tests/chunk.test.js`、`tests/core.test.js`、`tests/direct-chunked.test.js`、`tests/direct-single.test.js`、`tests/manager.test.js`、`tests/merge.test.js` 等 8 个 ｜ 使用方：`tests/manager.test.js`
+- `tests/helpers/fake-clock.js`（9） ｜ flush()、createFakeClock()、schedule()、nextDue()、now()、setTimer()、clearTimer()、sleep()、… ｜ 被导入：`tests/chunk.test.js`、`tests/core.test.js`、`tests/direct-chunked.test.js`、`tests/direct-single.test.js`、`tests/manager.test.js`、`tests/protocol.test.js` 等 7 个 ｜ 使用方：`tests/chunk.test.js`、`tests/core.test.js`、`tests/direct-chunked.test.js`、`tests/direct-single.test.js`、`tests/manager.test.js`、`tests/protocol.test.js` 等 7 个
+- `tests/helpers/fake-fetch.js`（9） ｜ encoder、contentOf()、concat()、cut()、respond()、hang()、record()、createFakeServer()、… ｜ 被导入：`tests/chunk.test.js`、`tests/core.test.js`、`tests/direct-chunked.test.js`、`tests/direct-single.test.js`、`tests/manager.test.js`、`tests/merge.test.js` 等 7 个 ｜ 使用方：`tests/chunk.test.js`、`tests/core.test.js`、`tests/direct-chunked.test.js`、`tests/direct-single.test.js`、`tests/manager.test.js`、`tests/merge.test.js` 等 7 个
+- `tests/helpers/fake-fs.js`（12） ｜ toBytes()、createControl()、enter()、through()、hold()、addAccess()、isAllowedName()、createFakeFile()、… ｜ 被导入：`tests/core.test.js`、`tests/direct-chunked.test.js`、`tests/direct-single.test.js`、`tests/manager.test.js`、`tests/merge.test.js`、`tests/worker-entry.test.js` ｜ 使用方：`tests/core.test.js`、`tests/direct-chunked.test.js`、`tests/direct-single.test.js`、`tests/manager.test.js`、`tests/merge.test.js`
 - `tests/helpers/fake-locks.js`（2） ｜ createFakeLocks()、hold() ｜ 被导入：`tests/core.test.js`、`tests/manager.test.js`、`tests/worker-entry.test.js` ｜ 使用方：`tests/core.test.js`、`tests/manager.test.js`、`tests/worker-entry.test.js`
 - `tests/helpers/fake-worker.js`（12） ｜ FakeWorker、FakeWorker.constructor()、FakeWorker.postMessage()、FakeWorker.terminate()、FakeWorker.emit()、FakeWorker.reply()、FakeWorker.event()、FakeWorker.crash()、… ｜ 导入：`src/protocol.js`、`src/types.js`、`src/worker/core.js` ｜ 被导入：`tests/manager.test.js` ｜ 使用方：`tests/manager.test.js`
-- `tests/helpers/memory-store.js`（4） ｜ CHUNK_FIELDS、pick()、bucketFor()、createMemoryStore() ｜ 导入：`src/errors.js`、`src/types.js` ｜ 被导入：`tests/core.test.js`、`tests/direct-chunked.test.js`、`tests/manager.test.js`、`tests/merge.test.js`、`tests/worker-entry.test.js` ｜ 使用方：`tests/core.test.js`、`tests/direct-chunked.test.js`、`tests/manager.test.js`、`tests/merge.test.js`、`tests/worker-entry.test.js`
+- `tests/helpers/memory-store.js`（4） ｜ CHUNK_FIELDS、pick()、bucketFor()、createMemoryStore() ｜ 导入：`src/errors.js`、`src/types.js` ｜ 被导入：`tests/core.test.js`、`tests/direct-chunked.test.js`、`tests/direct-single.test.js`、`tests/manager.test.js`、`tests/merge.test.js`、`tests/worker-entry.test.js` ｜ 使用方：`tests/core.test.js`、`tests/direct-chunked.test.js`、`tests/direct-single.test.js`、`tests/manager.test.js`、`tests/merge.test.js`、`tests/worker-entry.test.js`
 - `tests/manager.test.js`（36） ｜ FAKE_CRYPTO、EVENTS、TASK、fullEnv()、createHarness()、assertRejected()、collect()、postMessage()、… ｜ 导入：`src/errors.js`、`src/manager.js`、`src/types.js`、`tests/helpers/expect.js`、`tests/helpers/fake-clock.js`、`tests/helpers/fake-fetch.js` 等 10 个
 - `tests/merge.test.js`（8） ｜ concat()、bytesIn()、piece()、fields()、taskOf()、storedTask()、setup()、WRITE_SEQUENCE ｜ 导入：`src/types.js`、`src/worker/merge.js`、`tests/helpers/expect.js`、`tests/helpers/fake-fetch.js`、`tests/helpers/fake-fs.js`、`tests/helpers/memory-store.js`
 - `tests/package.test.js`（2） ｜ pkg、lock
@@ -74,7 +76,7 @@
 - globals：`package.json`
 - prettier：`package.json`
 - ref_any_dl：`examples/vite/download.worker.js`、`examples/vite/main.js`
-- ref_node_assert：`tests/check-browser.test.js`、`tests/check-worker-bundle.test.js`、`tests/chunk.test.js`、`tests/ci-workflow.test.js`、`tests/core.test.js`、`tests/dependencies.test.js` 等 17 个
+- ref_node_assert：`tests/check-browser.test.js`、`tests/check-worker-bundle.test.js`、`tests/chunk.test.js`、`tests/ci-workflow.test.js`、`tests/core.test.js`、`tests/dependencies.test.js` 等 18 个
 - ref_node_child_process：`scripts/check-browser.mjs`、`tests/check-browser.test.js`、`tests/core.test.js`、`tests/example-server.test.js`、`tests/worker-entry.test.js`
 - ref_node_crypto：`examples/vanilla/demo-content.mjs`、`tests/check-browser.test.js`、`tests/example-server.test.js`
 - ref_node_events：`examples/vanilla/server.mjs`、`tests/check-browser.test.js`
@@ -85,7 +87,7 @@
 - ref_node_os：`scripts/check-browser.mjs`、`scripts/check-worker-bundle.mjs`、`tests/check-browser.test.js`、`tests/check-worker-bundle.test.js`
 - ref_node_path：`examples/vanilla/server.mjs`、`scripts/check-browser.mjs`、`scripts/check-worker-bundle.mjs`、`tests/check-browser.test.js`、`tests/check-worker-bundle.test.js`、`tests/core.test.js` 等 9 个
 - ref_node_perf_hooks：`examples/vanilla/server.mjs`
-- ref_node_test：`tests/check-browser.test.js`、`tests/check-worker-bundle.test.js`、`tests/chunk.test.js`、`tests/ci-workflow.test.js`、`tests/core.test.js`、`tests/dependencies.test.js` 等 16 个
+- ref_node_test：`tests/check-browser.test.js`、`tests/check-worker-bundle.test.js`、`tests/chunk.test.js`、`tests/ci-workflow.test.js`、`tests/core.test.js`、`tests/dependencies.test.js` 等 17 个
 - ref_node_timers：`examples/vanilla/server.mjs`、`scripts/check-browser.mjs`
 - ref_node_url：`examples/vanilla/demo-content.mjs`、`examples/vanilla/server.mjs`、`scripts/check-browser.mjs`、`scripts/check-worker-bundle.mjs`、`tests/check-browser.test.js`、`tests/check-worker-bundle.test.js` 等 10 个
 - ref_node_worker_threads：`scripts/check-worker-bundle.mjs`
@@ -316,9 +318,9 @@ scripts/check-worker-bundle.mjs:186  def probeWorkerChunk()
 scripts/check-worker-bundle.mjs:312  def checkWorkerBundle()
 scripts/check-worker-bundle.mjs:410  def main()
 src/defaults.js:14  var DEFAULTS
-src/defaults.js:28  var CONSTANTS
-src/defaults.js:82  def show()
-src/defaults.js:98  def resolveRunOptions()
+src/defaults.js:29  var CONSTANTS
+src/defaults.js:86  def show()
+src/defaults.js:102  def resolveRunOptions()
 src/emitter.js:10  def createEmitter()
 src/errors.js:17  var MESSAGES
 src/errors.js:52  var ERROR_CODES
@@ -401,43 +403,42 @@ src/worker/chunk.js:282  def readUnsatisfiable()
 src/worker/chunk.js:304  def dispatch()
 src/worker/chunk.js:333  def requestOnce()
 src/worker/chunk.js:399  def downloadChunk()
-src/worker/core.js:114  var BATCH_ABORTING
-src/worker/core.js:122  var ERROR_TERMINAL
-src/worker/core.js:133  var DIRECT_ABORTING
-src/worker/core.js:146  class PostingError
-src/worker/core.js:148  def PostingError.constructor()
-src/worker/core.js:161  def realSleep()
-src/worker/core.js:179  def bufferedSize()
-src/worker/core.js:192  def withinBounds()
-src/worker/core.js:218  def toTaskInfo()
-src/worker/core.js:268  def directRecordIntact()
-src/worker/core.js:306  def sizeMatches()
-src/worker/core.js:327  def prepare()
-src/worker/core.js:517  def insertionIndex()
-src/worker/core.js:530  var commitQueue
-src/worker/core.js:548  def acceptChunk()
-src/worker/core.js:574  def persistChunk()
-src/worker/core.js:659  def stalledFor()
-src/worker/core.js:673  def startWatchdog()
-src/worker/core.js:709  def runBatch()
-src/worker/core.js:806  def complete()
-src/worker/core.js:832  def classify()
-src/worker/core.js:885  def announce()
-src/worker/core.js:916  def run()
-src/worker/core.js:941  def drive()
-src/worker/core.js:1171  def createSink()
-src/worker/core.js:1185  def createBufferedSink()
-src/worker/core.js:1243  def createSingleFilePlaceholder()
-src/worker/core.js:1282  def acquireTaskLock()
-src/worker/core.js:1331  def createCore()
-src/worker/core.js:1351  def register()
-src/worker/core.js:1373  def finish()
-src/worker/core.js:1384  def snapshotOf()
-src/worker/core.js:1390  def idOf()
-src/worker/core.js:1435  def cleanup()
-src/worker/core.js:1500  def claimInterrupt()
-src/worker/core.js:1513  def snapshotLeftBehind()
-src/worker/core.js:1530  def postInterrupted()
+src/worker/core.js:115  var BATCH_ABORTING
+src/worker/core.js:123  var ERROR_TERMINAL
+src/worker/core.js:134  var DIRECT_ABORTING
+src/worker/core.js:147  class PostingError
+src/worker/core.js:149  def PostingError.constructor()
+src/worker/core.js:162  def realSleep()
+src/worker/core.js:180  def bufferedSize()
+src/worker/core.js:193  def withinBounds()
+src/worker/core.js:219  def toTaskInfo()
+src/worker/core.js:269  def directRecordIntact()
+src/worker/core.js:307  def sizeMatches()
+src/worker/core.js:328  def prepare()
+src/worker/core.js:518  def insertionIndex()
+src/worker/core.js:531  var commitQueue
+src/worker/core.js:549  def acceptChunk()
+src/worker/core.js:575  def persistChunk()
+src/worker/core.js:660  def stalledFor()
+src/worker/core.js:674  def startWatchdog()
+src/worker/core.js:710  def runBatch()
+src/worker/core.js:807  def complete()
+src/worker/core.js:833  def classify()
+src/worker/core.js:886  def announce()
+src/worker/core.js:917  def run()
+src/worker/core.js:942  def drive()
+src/worker/core.js:1172  def createSink()
+src/worker/core.js:1186  def createBufferedSink()
+src/worker/core.js:1251  def acquireTaskLock()
+src/worker/core.js:1300  def createCore()
+src/worker/core.js:1320  def register()
+src/worker/core.js:1342  def finish()
+src/worker/core.js:1353  def snapshotOf()
+src/worker/core.js:1359  def idOf()
+src/worker/core.js:1404  def cleanup()
+src/worker/core.js:1469  def claimInterrupt()
+src/worker/core.js:1482  def snapshotLeftBehind()
+src/worker/core.js:1499  def postInterrupted()
 src/worker/direct-chunked.js:36  def nameOf()
 src/worker/direct-chunked.js:49  def stopStream()
 src/worker/direct-chunked.js:65  def removePartsDirectory()
@@ -452,6 +453,14 @@ src/worker/direct-chunked.js:294  def checkpoint()
 src/worker/direct-chunked.js:324  def acceptNow()
 src/worker/direct-chunked.js:355  def open()
 src/worker/direct-chunked.js:391  def assemble()
+src/worker/direct-single.js:37  def stopStream()
+src/worker/direct-single.js:50  def createSingleFileSink()
+src/worker/direct-single.js:67  def persist()
+src/worker/direct-single.js:83  def verify()
+src/worker/direct-single.js:104  def openStream()
+src/worker/direct-single.js:126  def commit()
+src/worker/direct-single.js:157  def acceptNow()
+src/worker/direct-single.js:179  def open()
 src/worker/direct.js:58  def createDirectAccount()
 src/worker/direct.js:76  def receive()
 src/worker/direct.js:84  def voidSlot()
@@ -505,47 +514,51 @@ tests/ci-workflow.test.js:13  var pkg
 tests/ci-workflow.test.js:17  var runSteps
 tests/ci-workflow.test.js:21  var actions
 tests/core.test.js:47  var TERMINAL
-tests/core.test.js:60  var BUDGET
-tests/core.test.js:61  var REPO
-tests/core.test.js:64  def microtasks()
-tests/core.test.js:69  def lockName()
-tests/core.test.js:72  def sameBytes()
-tests/core.test.js:84  def sameContent()
-tests/core.test.js:102  def lengths()
-tests/core.test.js:115  def batchesOf()
-tests/core.test.js:138  def stampRun()
-tests/core.test.js:162  def zeroedFrames()
-tests/core.test.js:179  def starts()
-tests/core.test.js:184  def terminalsOf()
-tests/core.test.js:189  def progressOf()
-tests/core.test.js:196  def pick()
-tests/core.test.js:207  def task()
-tests/core.test.js:226  def newRecord()
-tests/core.test.js:251  def chunk()
-tests/core.test.js:268  def piece()
-tests/core.test.js:284  def seed()
-tests/core.test.js:329  def createHarness()
-tests/core.test.js:357  def through()
-tests/core.test.js:414  def until()
-tests/core.test.js:493  def replyPosted()
-tests/core.test.js:511  def postedOrder()
-tests/core.test.js:532  def captureAtReply()
-tests/core.test.js:549  def resultOf()
-tests/core.test.js:565  def errorOf()
-tests/core.test.js:580  def contextFor()
-tests/core.test.js:604  def neverAborted()
-tests/core.test.js:4483  def createChunkedRig()
-tests/core.test.js:4526  def seedChunked()
-tests/core.test.js:4564  def watchParts()
-tests/core.test.js:5397  def seedAssembled()
-tests/core.test.js:5794  def runWriteFailure()
+tests/core.test.js:61  var BUDGET
+tests/core.test.js:62  var REPO
+tests/core.test.js:65  def microtasks()
+tests/core.test.js:70  def lockName()
+tests/core.test.js:73  def sameBytes()
+tests/core.test.js:85  def sameContent()
+tests/core.test.js:103  def lengths()
+tests/core.test.js:116  def batchesOf()
+tests/core.test.js:139  def stampRun()
+tests/core.test.js:163  def zeroedFrames()
+tests/core.test.js:180  def starts()
+tests/core.test.js:185  def terminalsOf()
+tests/core.test.js:190  def progressOf()
+tests/core.test.js:197  def pick()
+tests/core.test.js:202  def progressSizes()
+tests/core.test.js:213  def heldGate()
+tests/core.test.js:223  def task()
+tests/core.test.js:242  def newRecord()
+tests/core.test.js:267  def chunk()
+tests/core.test.js:284  def piece()
+tests/core.test.js:300  def seed()
+tests/core.test.js:345  def createHarness()
+tests/core.test.js:373  def through()
+tests/core.test.js:430  def until()
+tests/core.test.js:509  def replyPosted()
+tests/core.test.js:527  def postedOrder()
+tests/core.test.js:548  def captureAtReply()
+tests/core.test.js:565  def resultOf()
+tests/core.test.js:581  def errorOf()
+tests/core.test.js:596  def contextFor()
+tests/core.test.js:620  def neverAborted()
+tests/core.test.js:4499  def createChunkedRig()
+tests/core.test.js:4542  def seedChunked()
+tests/core.test.js:4580  def watchParts()
+tests/core.test.js:5413  def seedAssembled()
+tests/core.test.js:5810  def runWriteFailure()
+tests/core.test.js:6627  def createSingleRig()
+tests/core.test.js:6660  def seedSingle()
 tests/dependencies.test.js:20  var SRC
 tests/dependencies.test.js:27  var WORKER_LAYERS
-tests/dependencies.test.js:43  var PURE_WORKER_MODULES
-tests/dependencies.test.js:57  def isStorageOrLock()
-tests/dependencies.test.js:79  def jsFiles()
-tests/dependencies.test.js:94  def relOf()
-tests/dependencies.test.js:102  def parse()
+tests/dependencies.test.js:44  var PURE_WORKER_MODULES
+tests/dependencies.test.js:59  def isStorageOrLock()
+tests/dependencies.test.js:81  def jsFiles()
+tests/dependencies.test.js:96  def relOf()
+tests/dependencies.test.js:104  def parse()
 tests/direct-chunked.test.js:31  def closed()
 tests/direct-chunked.test.js:37  def microtasks()
 tests/direct-chunked.test.js:49  def chunk()
@@ -554,6 +567,16 @@ tests/direct-chunked.test.js:68  def sameBytes()
 tests/direct-chunked.test.js:80  def callsOf()
 tests/direct-chunked.test.js:125  def setup()
 tests/direct-chunked.test.js:225  def later()
+tests/direct-single.test.js:22  def closed()
+tests/direct-single.test.js:28  def microtasks()
+tests/direct-single.test.js:40  def chunk()
+tests/direct-single.test.js:55  def bytes()
+tests/direct-single.test.js:59  def sameBytes()
+tests/direct-single.test.js:71  def callsOf()
+tests/direct-single.test.js:76  def opens()
+tests/direct-single.test.js:80  def notAborted()
+tests/direct-single.test.js:111  def setup()
+tests/direct-single.test.js:185  def later()
 tests/example-server.test.js:43  var REPO_ROOT
 tests/example-server.test.js:45  var EXAMPLE_DIR
 tests/example-server.test.js:53  var AUTH

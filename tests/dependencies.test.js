@@ -33,6 +33,7 @@ const WORKER_LAYERS = [
     'worker/ranges.js',
     'worker/direct.js',
     'worker/direct-chunked.js',
+    'worker/direct-single.js',
   ],
 ]
 
@@ -46,6 +47,7 @@ const PURE_WORKER_MODULES = [
   'worker/ranges.js',
   'worker/direct.js',
   'worker/direct-chunked.js',
+  'worker/direct-single.js',
 ]
 
 /**
