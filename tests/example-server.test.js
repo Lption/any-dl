@@ -20,6 +20,8 @@ import {
   applyEvent,
   buildTask,
   buttonsFor,
+  bytesText,
+  cancelConsequence,
   describeError,
   downloadUrl,
   formatBytes,
@@ -1049,6 +1051,24 @@ describe('the demo server', () => {
       .map((path) => `/${path}`)
     assert.deepEqual([...seen].sort(), ['/main.js', ...expected].sort())
   })
+
+  test('serves the example page with the buffered-writing checkbox and the span for the consequence of a cancel', async () => {
+    // 方案 3.11：第三个复选框 `#opt-buffered`，确认框里说后果的半句是 `<span id="cancel-consequence">`
+    const html = (await getBytes(base, '/')).bytes.toString('utf8')
+    assert.match(html, /<input type="checkbox" id="opt-buffered" \/>/)
+    assert.match(html, /用缓冲写盘（先存 IndexedDB，再合并进文件）/)
+    // 另外两个复选框仍在；确认按钮的文字不变
+    assert.match(html, /<input type="checkbox" id="opt-no-size" \/>/)
+    assert.match(html, /<input type="checkbox" id="opt-save-as" \/>/)
+    assert.match(html, /删除文件并取消/)
+    // 那半句缺省是普通任务的说法；页面脚本打开对话框之前按任务重填它
+    const consequence =
+      /<span id="cancel-consequence"\s*>会删除未完成的文件。<\/span\s*>确定取消吗？/
+    assert.match(html, consequence)
+    const script = (await getBytes(base, '/main.js')).bytes.toString('utf8')
+    assert.ok(script.includes("byId('opt-buffered')"))
+    assert.ok(script.includes("byId('cancel-consequence')"))
+  })
 })
 
 describe('example page (the half of main.js that does not touch the DOM)', () => {
@@ -1220,7 +1240,10 @@ describe('example page (the half of main.js that does not touch the DOM)', () =>
       directoryHandle: directory,
       overwrite: false,
     }
-    const task = buildTask({ file, noSize: false, saveAs: false }, context)
+    const task = buildTask(
+      { file, noSize: false, saveAs: false, buffered: false },
+      context,
+    )
     assert.deepEqual(task, {
       id: 'demo-10MiB.bin',
       url: 'http://127.0.0.1:5173/api/download/demo-10MiB.bin?stall=1',
@@ -1233,15 +1256,21 @@ describe('example page (the half of main.js that does not touch the DOM)', () =>
     assert.equal(
       'directoryHandle' in
         buildTask(
-          { file, noSize: false, saveAs: false },
+          { file, noSize: false, saveAs: false, buffered: false },
           { ...context, directoryHandle: null },
         ),
       false,
     )
     // 两次 `start` 各有自己的 headers 对象
     assert.notEqual(
-      buildTask({ file, noSize: false, saveAs: false }, context).headers,
-      buildTask({ file, noSize: false, saveAs: false }, context).headers,
+      buildTask(
+        { file, noSize: false, saveAs: false, buffered: false },
+        context,
+      ).headers,
+      buildTask(
+        { file, noSize: false, saveAs: false, buffered: false },
+        context,
+      ).headers,
     )
   })
 
@@ -1254,15 +1283,24 @@ describe('example page (the half of main.js that does not touch the DOM)', () =>
       directoryHandle: directory,
       overwrite: false,
     }
-    const noSize = buildTask({ file, noSize: true, saveAs: false }, context)
+    const noSize = buildTask(
+      { file, noSize: true, saveAs: false, buffered: false },
+      context,
+    )
     assert.equal('fileSize' in noSize, false)
     assert.equal(noSize.directoryHandle, directory)
-    const saveAs = buildTask({ file, noSize: false, saveAs: true }, context)
+    const saveAs = buildTask(
+      { file, noSize: false, saveAs: true, buffered: false },
+      context,
+    )
     assert.deepEqual(
       [saveAs.pickerMode, 'directoryHandle' in saveAs, saveAs.fileSize],
       ['save-file', false, 10 * MiB],
     )
-    const plain = buildTask({ file, noSize: false, saveAs: false }, context)
+    const plain = buildTask(
+      { file, noSize: false, saveAs: false, buffered: false },
+      context,
+    )
     assert.equal('pickerMode' in plain, false)
     assert.equal('overwrite' in plain, false)
   })
@@ -1276,9 +1314,12 @@ describe('example page (the half of main.js that does not touch the DOM)', () =>
       directoryHandle: directory,
       overwrite: false,
     }
-    const first = buildTask({ file, noSize: false, saveAs: false }, context)
+    const first = buildTask(
+      { file, noSize: false, saveAs: false, buffered: false },
+      context,
+    )
     const retried = buildTask(
-      { file, noSize: false, saveAs: false },
+      { file, noSize: false, saveAs: false, buffered: false },
       { ...context, overwrite: true },
     )
     assert.equal(retried.overwrite, true)
@@ -1471,6 +1512,268 @@ describe('example page (the half of main.js that does not touch the DOM)', () =>
       [retry.state, retry.error, retry.note, retry.beforeStart, retry.attempt],
       ['starting', null, null, 'downloading', 9],
     )
+  })
+
+  test('the "buffered writing" checkbox: ticked passes writeMode, unticked leaves it to the library', () => {
+    // TC-188
+    const file = known('demo-10MiB.bin')
+    const context = {
+      base: PAGE,
+      search: '',
+      directoryHandle: directory,
+      overwrite: false,
+    }
+    const buffered = buildTask(
+      { file, noSize: false, saveAs: false, buffered: true },
+      context,
+    )
+    // 勾上时只多一个字段，其余与不勾时一样
+    const { writeMode, ...rest } = buffered
+    assert.equal(writeMode, 'buffered')
+    assert.deepEqual(
+      rest,
+      buildTask(
+        { file, noSize: false, saveAs: false, buffered: false },
+        context,
+      ),
+    )
+    // 「覆盖并重试」照记下的选项重建任务：勾过「用缓冲写盘」的仍是缓冲写盘
+    const retried = buildTask(
+      { file, noSize: false, saveAs: false, buffered: true },
+      { ...context, overwrite: true },
+    )
+    assert.deepEqual([retried.overwrite, retried.writeMode], [true, 'buffered'])
+    // 两个复选框各管各的：另存为的任务也可以缓冲写盘
+    const both = buildTask(
+      { file, noSize: false, saveAs: true, buffered: true },
+      context,
+    )
+    assert.deepEqual(
+      [both.pickerMode, both.writeMode, 'directoryHandle' in both],
+      ['save-file', 'buffered', false],
+    )
+    // 不勾时不传 writeMode：目录模式与另存为都一样，用库的默认
+    for (const saveAs of [false, true]) {
+      assert.equal(
+        'writeMode' in
+          buildTask({ file, noSize: false, saveAs, buffered: false }, context),
+        false,
+      )
+    }
+  })
+
+  test('bytes text: merged and buffered, or saved and unsaved by the layout', () => {
+    // TC-189
+    const buffered = info({
+      loaded: 6 * MiB,
+      mergedSize: 2 * MiB,
+      bufferedSize: 4 * MiB,
+      savedSize: 6 * MiB,
+    })
+    assert.equal(bytesText(buffered), '已合并 2 MiB · 已缓冲 4 MiB')
+    /** @param {Partial<TaskInfo>} [fields] */
+    const direct = (fields = {}) =>
+      info({
+        writeMode: 'direct',
+        directLayout: 'chunked',
+        loaded: 6 * MiB,
+        mergedSize: 2 * MiB,
+        bufferedSize: 4 * MiB,
+        savedSize: 2 * MiB,
+        ...fields,
+      })
+    assert.equal(bytesText(direct()), '分块直写 · 已保存 2 MiB · 未保存 4 MiB')
+    assert.equal(
+      bytesText(direct({ directLayout: 'single-file' })),
+      '单文件直写 · 已保存 2 MiB · 未保存 4 MiB',
+    )
+    // 已全部保存（savedSize === loaded）时只显示「已保存 A」
+    assert.equal(
+      bytesText(direct({ savedSize: 6 * MiB })),
+      '分块直写 · 已保存 6 MiB',
+    )
+    assert.equal(
+      bytesText(direct({ directLayout: 'single-file', savedSize: 6 * MiB })),
+      '单文件直写 · 已保存 6 MiB',
+    )
+    // 一片都还没保存
+    assert.equal(
+      bytesText(
+        direct({
+          loaded: 3 * MiB,
+          mergedSize: 0,
+          bufferedSize: 3 * MiB,
+          savedSize: 0,
+        }),
+      ),
+      '分块直写 · 已保存 0 B · 未保存 3 MiB',
+    )
+  })
+
+  test('a cancelled row says what was left behind: the file, the parts directory, or both', () => {
+    // TC-190
+    /** @param {RowEvent} event */
+    const noteOf = (event) => run([attempt, started, event]).note
+    assert.equal(
+      noteOf({ type: 'cancelled', fileRemoved: false }),
+      '未完成的文件没有删除',
+    )
+    assert.equal(
+      noteOf({ type: 'cancelled', fileRemoved: true, partsRemoved: false }),
+      '分块目录没有删除',
+    )
+    assert.equal(
+      noteOf({ type: 'cancelled', fileRemoved: false, partsRemoved: false }),
+      '未完成的文件没有删除；分块目录没有删除',
+    )
+    // 都删掉了，或不是分块直写的任务（没有 partsRemoved）：没有附注
+    assert.equal(
+      noteOf({ type: 'cancelled', fileRemoved: true, partsRemoved: true }),
+      null,
+    )
+    assert.equal(noteOf({ type: 'cancelled', fileRemoved: true }), null)
+    // 状态与按钮照旧
+    const both = run([
+      attempt,
+      started,
+      { type: 'cancelled', fileRemoved: false, partsRemoved: false },
+    ])
+    assert.deepEqual(
+      [both.state, statusText(both), buttonsFor(both)],
+      ['cancelled', '已取消', []],
+    )
+  })
+
+  test('a restored row whose file is already complete says so, until the next attempt', () => {
+    // TC-191、TC-192
+    const complete = info({
+      writeMode: 'direct',
+      directLayout: 'chunked',
+      loaded: 10 * MiB,
+      mergedSize: 10 * MiB,
+      savedSize: 10 * MiB,
+      assembled: true,
+    })
+    const row = run([{ type: 'restored', task: complete }])
+    assert.deepEqual(
+      [
+        row.state,
+        statusText(row),
+        buttonsFor(row),
+        progressText(row.state, row.task),
+      ],
+      ['paused', '已暂停', ['resume', 'cancel'], '10 MiB / 10 MiB（100%）'],
+    )
+    assert.equal(
+      row.note,
+      '文件已完整，点『继续』只清理分块目录（不需要网络）；『取消』会连同文件一起删除',
+    )
+    // 随后的启动尝试把附注清掉，启动之后也没有
+    assert.equal(
+      run([
+        { type: 'restored', task: complete },
+        { type: 'attempt', attempt: 2 },
+      ]).note,
+      null,
+    )
+    const restarted = run([
+      { type: 'restored', task: complete },
+      { type: 'attempt', attempt: 2 },
+      { type: 'started', task: complete, reset: false },
+    ])
+    assert.equal(restarted.note, null)
+
+    // 没有标记的记录没有附注：普通暂停的记录
+    assert.equal(
+      run([
+        { type: 'restored', task: info({ loaded: MiB, bufferedSize: MiB }) },
+      ]).note,
+      null,
+    )
+    // 范围齐了而拼接没做成（loaded === fileSize，没有标记）：目标文件还没写出来，不算「文件已完整」
+    const unassembled = info({
+      writeMode: 'direct',
+      directLayout: 'chunked',
+      loaded: 10 * MiB,
+      mergedSize: 10 * MiB,
+      savedSize: 10 * MiB,
+    })
+    assert.equal(run([{ type: 'restored', task: unassembled }]).note, null)
+    // 缓冲写盘与单文件直写的记录 assembled 恒为假
+    assert.equal(
+      run([
+        {
+          type: 'restored',
+          task: info({ loaded: 10 * MiB, mergedSize: 10 * MiB }),
+        },
+      ]).note,
+      null,
+    )
+    assert.equal(
+      run([
+        {
+          type: 'restored',
+          task: info({ writeMode: 'direct', directLayout: 'single-file' }),
+        },
+      ]).note,
+      null,
+    )
+  })
+
+  test('the cancel dialog names the consequence: the complete file only when it is complete', () => {
+    // TC-193
+    const complete = info({
+      writeMode: 'direct',
+      directLayout: 'chunked',
+      loaded: 10 * MiB,
+      savedSize: 10 * MiB,
+      assembled: true,
+    })
+    assert.equal(
+      cancelConsequence(complete),
+      '会删除已经下载完整的文件（只想清理残留，请返回后点『继续』）。',
+    )
+    // 其余任务（含 loaded === fileSize 而没有标记的、没有快照的行）是原来的半句
+    const others = [
+      null,
+      info(),
+      info({ loaded: 10 * MiB, mergedSize: 10 * MiB }),
+      info({ writeMode: 'direct', directLayout: 'chunked', loaded: 10 * MiB }),
+      info({
+        writeMode: 'direct',
+        directLayout: 'single-file',
+        loaded: 10 * MiB,
+        savedSize: 10 * MiB,
+      }),
+    ]
+    for (const task of others) {
+      assert.equal(cancelConsequence(task), '会删除未完成的文件。')
+    }
+    assert.equal(
+      others.filter((task) => cancelConsequence(task).includes('已经下载完整'))
+        .length,
+      0,
+    )
+    assert.ok(cancelConsequence(complete).includes('已经下载完整'))
+  })
+
+  test('the snapshot of a task just started carries the four fields of this release', () => {
+    // TC-194
+    assert.deepEqual(info(), {
+      id: 'demo-10MiB.bin',
+      fileName: 'demo-10MiB.bin',
+      fileSize: 10 * MiB,
+      chunkSize: 50 * MiB,
+      mergedSize: 0,
+      bufferedSize: 0,
+      loaded: 0,
+      savedSize: 0,
+      writeMode: 'buffered',
+      directLayout: null,
+      assembled: false,
+      createdAt: 1,
+      updatedAt: 1,
+    })
   })
 
   test('ERR_FILE_EXISTS offers overwrite and retry wherever the row returns to; other start failures only show the error', () => {

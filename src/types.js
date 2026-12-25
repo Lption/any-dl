@@ -511,6 +511,10 @@ export {}
  * @property {string} id
  * @property {FileSystemFileHandle} fileHandle
  * @property {boolean} createdNow 目标文件是这次 `start()` 创建的占位文件，失败时要删
+ * @property {FileSystemDirectoryHandle | null} partsDirectory 目标文件所在的目录，分块目录建在它里面；分块直写的新任务才有。
+ *   启动失败时对它 `removeEntry(partsName)`，所以这里记的是上一级，不是分块目录自己的句柄
+ * @property {string | null} partsName 分块目录的名字。非空就表示这个目录是这次 `start()` 建的，启动失败时要删——
+ *   只看它，不看 `createdNow`（`overwrite: true` 与「同时给两个句柄」的任务 `createdNow` 是假，分块目录照样是自己建的）
  */
 
 /**

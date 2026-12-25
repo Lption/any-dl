@@ -2,7 +2,11 @@ import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 
 import { DownloadError } from '../src/errors.js'
-import { createDownloadManager, isSupported } from '../src/manager.js'
+import {
+  createDownloadManager,
+  isSupported,
+  partsDirectoryName,
+} from '../src/manager.js'
 import {
   driveToError,
   driveToValue,
@@ -25,6 +29,18 @@ import {
 
 /** manager 选项里的请求超时（毫秒）。定时器来自假时钟，所以超时只在 `clock.advance()` 时发生 */
 const TIMEOUT = 1000
+
+/**
+ * `env.crypto.randomUUID()` 的替身给出的 uuid：每次都是同一串，分块目录的名字因此可以断言
+ * （去掉连字符后的前 8 位是 `12345678`）。
+ */
+const UUID = '12345678-1234-4abc-8def-0123456789ab'
+
+/** 确定性的 `crypto` 替身，装到 `env.crypto` 上 */
+const FAKE_CRYPTO = { randomUUID: () => UUID }
+
+/** 分块目录名字里由 `UUID` 得来的那一段 */
+const UUID_TAG = '12345678'
 
 /** 主线程对外的七个事件 */
 const EVENTS = [
@@ -70,6 +86,10 @@ function fullEnv() {
  * 一套测试装置：假时钟、共用脚本的假 Worker 池、假 console，以及建在它们上面的 manager。
  * 定时器取自假时钟，没有应答的请求不会拖住进程。
  *
+ * `writeMode` 缺省是 `'buffered'`：第一期的用例守的是缓冲写盘的行为不变（架构 5.3），而库的缺省自 T5 起是
+ * `'direct'`——目录模式的任务会多建一个分块目录，`start` 消息多出写入方式的字段。直接写盘的用例显式传 `writeMode`；
+ * 要测库自己的缺省时传 `writeMode: undefined`。
+ *
  * @param {any} [options] 透给 `createDownloadManager()`；`createWorker`、`requestTimeoutMs`、`env` 由装置给出
  */
 function createHarness(options = {}) {
@@ -99,11 +119,13 @@ function createHarness(options = {}) {
     Worker: class {},
     indexedDB: {},
     AbortSignal: { any() {} },
+    crypto: FAKE_CRYPTO,
   }
   const manager = createDownloadManager({
     createWorker: pool.createWorker,
     requestTimeoutMs: TIMEOUT,
     env,
+    writeMode: 'buffered',
     ...options,
   })
   // 缺省的脚本：没有记录，新任务一启动就进入运行
@@ -2091,6 +2113,8 @@ describe('the start message', () => {
       chunkSize: 10,
       maxRetries: 0,
       owned: true,
+      // 新任务的写入方式由 manager 定下后随消息下发（这套装置选的是缓冲写盘）
+      writeMode: 'buffered',
     })
     // 未传的运行参数没有键
     for (const key of [
@@ -3031,6 +3055,1124 @@ describe('cancel()', () => {
   })
 })
 
+/* ------------- T5（第二期）：选写入方式，含第一批的临时规则 -------------- */
+
+/** `demo.bin` 的分块目录在测试里的名字：文件名的前缀、确定性 uuid 的那 8 位、后缀 */
+const PARTS = `demo.bin.${UUID_TAG}.parts`
+
+/**
+ * 让 Worker 报告一条分块直写的记录：目标文件是 `file`，分块目录在 `dir` 里。
+ *
+ * @param {Harness} h
+ * @param {any} file
+ * @param {any} dir
+ * @param {Record<string, any>} [fields]
+ */
+function storeChunkedRecord(h, file, dir, fields = {}) {
+  h.pool.script.get = () => ({
+    task: {
+      ...TASK,
+      fileHandle: file.handle,
+      owned: true,
+      writeMode: 'direct',
+      directLayout: 'chunked',
+      directoryHandle: dir.handle,
+      partsName: PARTS,
+      ...fields,
+    },
+    chunks: [],
+  })
+}
+
+/**
+ * 让 `cancel` 的假应答照消息回话：分块直写的记录多带 `partsRemoved`，其余记录不带。
+ *
+ * @param {Harness} h
+ */
+function echoCancel(h) {
+  h.pool.script.cancel = (/** @type {any} */ message) =>
+    message.removeParts === undefined
+      ? { fileRemoved: message.removeFile }
+      : {
+          fileRemoved: message.removeFile,
+          partsRemoved: message.removeParts,
+        }
+}
+
+/**
+ * 把两个句柄上的权限调用按先后记进同一份日志，每一项是 `<句柄>:<方法>`，用来断言「先目录、后文件」。
+ * 句柄自己的调用日志照旧。
+ *
+ * `linked` 为真时模拟方案 3.6 说的浏览器行为：目录句柄拿到读写授权之后，里面的文件句柄一查就是已授予——
+ * 目录的 `requestPermission()` 有什么结果，文件句柄的权限状态就跟着变成什么。
+ *
+ * @param {any} dir
+ * @param {any} file
+ * @param {{ linked?: boolean }} [options]
+ * @returns {string[]}
+ */
+function permissionLog(dir, file, { linked = false } = {}) {
+  /** @type {string[]} */
+  const log = []
+  const handles = /** @type {[string, any][]} */ ([
+    ['dir', dir],
+    ['file', file],
+  ])
+  for (const [name, fake] of handles) {
+    for (const method of ['queryPermission', 'requestPermission']) {
+      const original = fake.handle[method]
+      fake.handle[method] = (/** @type {any[]} */ ...args) => {
+        log.push(`${name}:${method}`)
+        const outcome = original(...args)
+        if (linked && name === 'dir' && method === 'requestPermission') {
+          return outcome.then((/** @type {PermissionState} */ state) => {
+            file.permission.readwrite = state
+            return state
+          })
+        }
+        return outcome
+      }
+    }
+  }
+  return log
+}
+
+/** `cancel` 消息里本任务关心的两项 */
+function cancelRequests(/** @type {Harness} */ h) {
+  return h
+    .worker()
+    .sentOf('cancel')
+    .map((/** @type {any} */ message) => [
+      message.removeFile,
+      message.removeParts,
+    ])
+}
+
+describe('createDownloadManager() · the writeMode option', () => {
+  test("writeMode must be 'direct' or 'buffered', like pickerMode", () => {
+    // TC-166 ②：与 pickerMode 同一个做法，构造时抛 TypeError
+    for (const value of ['weird', '', 'DIRECT', null, 0, true, {}]) {
+      assert.throws(
+        () => createHarness({ writeMode: value }),
+        (/** @type {any} */ error) =>
+          error instanceof TypeError && error.message.includes('writeMode'),
+        String(value),
+      )
+    }
+    // 两个取值与不传都合法
+    for (const value of ['direct', 'buffered', undefined]) {
+      assert.ok(createHarness({ writeMode: value }).manager)
+    }
+  })
+})
+
+describe('start() · the writing mode of a new task', () => {
+  test('directory mode with nothing passed is chunked direct writing: the parts directory is created after the placeholder, before the message', async () => {
+    // TC-160：装置传 `writeMode: undefined`，测的是库自己的缺省
+    const h = createHarness({ writeMode: undefined })
+    const dir = newDirectory(h)
+    h.pickers.directory = dir.handle
+    const starting = h.manager.start(directoryTask())
+    /** @type {string[] | null} `start` 消息到达 Worker 那一刻的时间线 */
+    let atMessage = null
+    h.worker().onMessage = (/** @type {any} */ message) => {
+      if (message.type === 'start') atMessage = [...h.timeline]
+    }
+    await starting
+    const { task: sent } = startMessages(h)[0]
+    assert.deepEqual(
+      [sent.writeMode, sent.directLayout, sent.directoryHandle, sent.partsName],
+      ['direct', 'chunked', dir.handle, PARTS],
+    )
+    // 使用方的原始字段，加上 manager 算出的五项，没有别的键
+    assert.deepEqual(Object.keys(sent).sort(), [
+      'directLayout',
+      'directoryHandle',
+      'fileHandle',
+      'fileName',
+      'id',
+      'owned',
+      'partsName',
+      'url',
+      'writeMode',
+    ])
+    assert.equal(sent.fileHandle, dir.file('demo.bin').handle)
+    assert.equal(sent.owned, true)
+    // 先权限，再占位文件，再分块目录；都在消息出门之前
+    assert.deepEqual(atMessage, [
+      'picker:directory',
+      'fs:queryPermission',
+      'fs:getFileHandle',
+      'fs:getFileHandle',
+      'fs:getDirectoryHandle',
+    ])
+    assert.deepEqual(callsOf(dir).at(-1), [
+      'getDirectoryHandle',
+      [PARTS, { create: true }],
+    ])
+    assert.deepEqual([...dir.directories.keys()], [PARTS])
+    assert.deepEqual(h.pickers.fileCalls, [])
+    assert.deepEqual(dir.file('demo.bin').log(), [])
+  })
+
+  test('a fileName of 100 Chinese characters is not refused: the parts directory takes a 48-byte prefix of it', async () => {
+    // TC-179 ②
+    const h = createHarness({ writeMode: undefined })
+    const dir = newDirectory(h)
+    h.pickers.directory = dir.handle
+    const fileName = '汉'.repeat(100)
+    await h.manager.start(directoryTask({ fileName }))
+    const { partsName } = startMessages(h)[0].task
+    assert.equal(partsName, `${'汉'.repeat(16)}.${UUID_TAG}.parts`)
+    assert.ok(
+      new TextEncoder().encode(partsName).byteLength <= 63,
+      'the name fits in 63 bytes',
+    )
+    assert.equal(dir.file(fileName).exists, true)
+    assert.deepEqual([...dir.directories.keys()], [partsName])
+  })
+
+  test('a task that gives both handles is chunked direct writing in that directory, after the directory permission is confirmed', async () => {
+    // TC-163：目标文件按 fileHandle 取，落盘机制按「拿得到目录句柄」算
+    const h = createHarness({ writeMode: undefined })
+    const dir = newDirectory(h)
+    const file = newFile(h)
+    const starting = h.manager.start(
+      newTask(file, { directoryHandle: dir.handle }),
+    )
+    /** @type {string[] | null} */
+    let atMessage = null
+    h.worker().onMessage = (/** @type {any} */ message) => {
+      if (message.type === 'start') atMessage = [...h.timeline]
+    }
+    await starting
+    const { task: sent } = startMessages(h)[0]
+    assert.deepEqual(
+      [
+        sent.fileHandle,
+        sent.owned,
+        sent.writeMode,
+        sent.directLayout,
+        sent.directoryHandle,
+        sent.partsName,
+      ],
+      [file.handle, true, 'direct', 'chunked', dir.handle, PARTS],
+    )
+    // 目录里没有建目标文件，只多了分块目录
+    assert.equal(dir.files.size, 0)
+    assert.deepEqual([...dir.directories.keys()], [PARTS])
+    // 这一支 resolveFileHandle() 没有确认过目录的权限：建目录之前先确认
+    assert.deepEqual(callsOf(dir), [
+      ['queryPermission', [{ mode: 'readwrite' }]],
+      ['getDirectoryHandle', [PARTS, { create: true }]],
+    ])
+    assert.deepEqual(atMessage, [
+      'fs:getFile',
+      'fs:queryPermission',
+      'fs:getDirectoryHandle',
+    ])
+    assert.deepEqual(h.pickers.directoryCalls, [])
+
+    // 目录权限被拒：ERR_PERMISSION_DENIED，不建目录、不发消息
+    const denied = newDirectory(h, {
+      permission: { readwrite: 'prompt' },
+      requestOutcome: 'denied',
+    })
+    await expectDownloadError(
+      h.manager.start(
+        newTask(newFile(h), { id: 'task-2', directoryHandle: denied.handle }),
+      ),
+      'ERR_PERMISSION_DENIED',
+    )
+    assert.deepEqual(denied.log(), ['queryPermission', 'requestPermission'])
+    assert.equal(denied.directories.size, 0)
+    // 申请本身抛错：同样 ERR_PERMISSION_DENIED，带 cause
+    const thrown = newDirectory(h, {
+      permission: { readwrite: 'prompt' },
+    })
+    thrown.fail.requestPermission = new DOMException('Denied', 'SecurityError')
+    const error = await expectDownloadError(
+      h.manager.start(
+        newTask(newFile(h), { id: 'task-3', directoryHandle: thrown.handle }),
+      ),
+      'ERR_PERMISSION_DENIED',
+    )
+    assert.ok(error.cause instanceof DOMException)
+    assert.equal(thrown.directories.size, 0)
+    assert.equal(startMessages(h).length, 1)
+  })
+
+  test("a manager created with writeMode: 'buffered' keeps new tasks on buffered writing", async () => {
+    // TC-164：不建分块目录；消息带 writeMode，不带落盘机制与目录
+    const h = createHarness({ writeMode: 'buffered' })
+    const dir = newDirectory(h)
+    h.pickers.directory = dir.handle
+    await h.manager.start(directoryTask())
+    const { task: sent } = startMessages(h)[0]
+    assert.equal(sent.writeMode, 'buffered')
+    assert.deepEqual(
+      ['directLayout', 'directoryHandle', 'partsName'].map(
+        (key) => key in sent,
+      ),
+      [false, false, false],
+    )
+    assert.deepEqual(
+      callsOf(dir).map(([method]) => method),
+      ['queryPermission', 'getFileHandle', 'getFileHandle'],
+    )
+    assert.equal(dir.directories.size, 0)
+  })
+
+  test('the writeMode of the task overrides the one of the manager, both ways', async () => {
+    // TC-165
+    const forced = createHarness({ writeMode: 'buffered' })
+    const dir = newDirectory(forced)
+    forced.pickers.directory = dir.handle
+    await forced.manager.start(directoryTask({ writeMode: 'direct' }))
+    const sent = startMessages(forced)[0].task
+    assert.deepEqual(
+      [sent.writeMode, sent.directLayout, sent.directoryHandle, sent.partsName],
+      ['direct', 'chunked', dir.handle, PARTS],
+    )
+    assert.deepEqual([...dir.directories.keys()], [PARTS])
+
+    const h = createHarness({ writeMode: undefined })
+    const quiet = newDirectory(h)
+    h.pickers.directory = quiet.handle
+    await h.manager.start(directoryTask({ writeMode: 'buffered' }))
+    const buffered = startMessages(h)[0].task
+    assert.equal(buffered.writeMode, 'buffered')
+    assert.equal('directLayout' in buffered, false)
+    assert.equal(quiet.directories.size, 0)
+  })
+
+  test('a writeMode that is neither direct nor buffered is ERR_INVALID_TASK, before any side effect', async () => {
+    // TC-166 ①
+    const h = createHarness({ writeMode: undefined })
+    const file = newFile(h)
+    for (const value of ['weird', '', 'DIRECT', null, 0, true, {}]) {
+      const error = await expectDownloadError(
+        h.manager.start(newTask(file, { writeMode: value })),
+        'ERR_INVALID_TASK',
+      )
+      assert.match(error.message, /writeMode/)
+    }
+    // 目录模式的任务同样在弹选择器之前被拦下
+    await expectDownloadError(
+      h.manager.start(directoryTask({ writeMode: 'weird' })),
+      'ERR_INVALID_TASK',
+    )
+    assert.equal(h.pool.workers.length, 0)
+    assert.deepEqual(h.pickers.directoryCalls, [])
+    assert.deepEqual(h.pickers.fileCalls, [])
+    assert.deepEqual(h.timeline, [])
+  })
+
+  test('TEMP rule: a task that cannot reach a directory handle falls back to buffered writing, and an explicit direct is refused', async () => {
+    // 第一批的临时规则（方案 3.15 第 5 步）。T9 换成最终规则之后，这两类任务是单文件直写（TC-161、TC-162）
+    const h = createHarness({ writeMode: undefined })
+    // 只给 fileHandle：管理器的缺省是 'direct'，按缓冲写盘发出
+    await h.manager.start(newTask(newFile(h)))
+    const byHandle = startMessages(h)[0].task
+    assert.equal(byHandle.writeMode, 'buffered')
+    assert.deepEqual(
+      ['directLayout', 'directoryHandle', 'partsName'].map(
+        (key) => key in byHandle,
+      ),
+      [false, false, false],
+    )
+    h.worker().event('completed', { id: 'task-1', task: TASK })
+    // 另存为：选择器照常弹，任务按缓冲写盘发出
+    h.pickers.file = newFile(h).handle
+    await h.manager.start(saveFileTask({ id: 'task-2' }))
+    const bySaveAs = startMessages(h)[1].task
+    assert.deepEqual(
+      [bySaveAs.writeMode, 'directLayout' in bySaveAs],
+      ['buffered', false],
+    )
+    assert.equal(h.pickers.fileCalls.length, 1)
+    h.worker().event('completed', { id: 'task-2', task: TASK })
+
+    // 显式要求 'direct' 而拿不到目录句柄：ERR_INVALID_TASK，不发消息
+    const refused = await expectDownloadError(
+      h.manager.start(
+        newTask(newFile(h), { id: 'task-3', writeMode: 'direct' }),
+      ),
+      'ERR_INVALID_TASK',
+    )
+    assert.match(refused.message, /directoryHandle/)
+    // 另存为的任务也一样（此时选择器已经弹过了）
+    await expectDownloadError(
+      h.manager.start(saveFileTask({ id: 'task-4', writeMode: 'direct' })),
+      'ERR_INVALID_TASK',
+    )
+    assert.equal(startMessages(h).length, 2)
+
+    // 管理器选项显式写成 'direct' 不算任务「显式要求」：照旧回退
+    const explicit = createHarness({ writeMode: 'direct' })
+    await explicit.manager.start(newTask(newFile(explicit)))
+    assert.equal(startMessages(explicit)[0].task.writeMode, 'buffered')
+  })
+
+  test('with a record nothing is decided again: the writeMode of the caller goes as given, nothing else is added', async () => {
+    // TC-167 的假 Worker 那一半（与记录不同时 Worker 的拒绝见联调）
+    const h = createHarness({ writeMode: undefined })
+    const dir = newDirectory(h)
+    dir.addDirectory(PARTS)
+    const file = newFile(h, { content: 'half' })
+    storeChunkedRecord(h, file, dir)
+    await h.manager.start({ id: 'task-1', url: URL_ })
+    h.worker().event('completed', { id: 'task-1', task: TASK })
+    await h.manager.start({ id: 'task-1', url: URL_, writeMode: 'buffered' })
+    // 不给就没有这个键；给了原样下发，不替它填默认值。落盘机制的三个键都不补回去
+    assert.deepEqual(
+      startMessages(h).map((message) => message.task),
+      [
+        { id: 'task-1', url: URL_, fileHandle: file.handle, owned: true },
+        {
+          id: 'task-1',
+          url: URL_,
+          fileHandle: file.handle,
+          owned: true,
+          writeMode: 'buffered',
+        },
+      ],
+    )
+    // 续传不建新的分块目录；目录句柄只确认权限
+    assert.deepEqual(dir.log(), ['queryPermission', 'queryPermission'])
+    assert.deepEqual([...dir.directories.keys()], [PARTS])
+
+    // 缓冲写盘的记录：管理器的缺省是 'direct'，也不会替它改成直接写盘
+    const plain = createHarness({ writeMode: undefined })
+    const stored = newFile(plain, { content: 'half' })
+    storeRecord(plain, stored)
+    await plain.manager.start({ id: 'task-1', url: URL_ })
+    assert.deepEqual(startMessages(plain)[0].task, {
+      id: 'task-1',
+      url: URL_,
+      fileHandle: stored.handle,
+      owned: true,
+    })
+  })
+})
+
+describe('start() · the permissions of a stored record', () => {
+  test('a chunked direct record: the directory is asked before the file; once it is granted the file needs no second prompt', async () => {
+    // TC-168、TC-169。变异：把 resolveFileHandle() 里两次确认的顺序对调，这条失败
+    for (const linked of [false, true]) {
+      const h = createHarness({ writeMode: undefined })
+      const dir = newDirectory(h, { permission: { readwrite: 'prompt' } })
+      const file = newFile(h, {
+        content: 'half',
+        permission: { readwrite: 'prompt' },
+      })
+      storeChunkedRecord(h, file, dir)
+      const log = permissionLog(dir, file, { linked })
+      await h.manager.start({ id: 'task-1', url: URL_ })
+      // 目录的 requestPermission 排在文件的任何权限调用之前
+      const firstFileCall = log.findIndex((entry) => entry.startsWith('file:'))
+      assert.ok(log.indexOf('dir:requestPermission') < firstFileCall)
+      const expected = [
+        'dir:queryPermission',
+        'dir:requestPermission',
+        'file:queryPermission',
+      ]
+      if (!linked) expected.push('file:requestPermission')
+      assert.deepEqual(log, expected)
+      assert.equal(startMessages(h)[0].task.fileHandle, file.handle)
+    }
+  })
+
+  test('a chunked direct record whose directory is refused: ERR_PERMISSION_DENIED before the file handle is touched', async () => {
+    // TC-168
+    const h = createHarness({ writeMode: undefined })
+    const dir = newDirectory(h, {
+      permission: { readwrite: 'prompt' },
+      requestOutcome: 'denied',
+    })
+    const file = newFile(h, { content: 'half', permission: 'prompt' })
+    storeChunkedRecord(h, file, dir)
+    const log = permissionLog(dir, file)
+    await expectDownloadError(
+      h.manager.start({ id: 'task-1', url: URL_ }),
+      'ERR_PERMISSION_DENIED',
+    )
+    assert.deepEqual(log, ['dir:queryPermission', 'dir:requestPermission'])
+    assert.deepEqual(file.log(), [])
+    assert.equal(startMessages(h).length, 0)
+    // 权限恢复之后可以续传
+    dir.requestOutcome = 'granted'
+    await h.manager.start({ id: 'task-1', url: URL_ })
+    assert.equal(startMessages(h).length, 1)
+    assert.deepEqual(log.slice(4), [
+      'file:queryPermission',
+      'file:requestPermission',
+    ])
+  })
+
+  test('a buffered record and a single-file record: only the file handle is confirmed, whatever else the record carries', async () => {
+    // TC-170
+    for (const fields of [
+      { writeMode: 'buffered', directLayout: null },
+      { writeMode: 'direct', directLayout: 'single-file' },
+    ]) {
+      const h = createHarness({ writeMode: undefined })
+      const dir = newDirectory(h, { permission: 'prompt' })
+      const file = newFile(h, { content: 'half', permission: 'prompt' })
+      // 记录上即使带着目录句柄也不看
+      storeRecord(h, file, {
+        owned: true,
+        directoryHandle: dir.handle,
+        partsName: PARTS,
+        ...fields,
+      })
+      await h.manager.start({ id: 'task-1', url: URL_ })
+      assert.deepEqual(dir.log(), [])
+      assert.deepEqual(callsOf(file), [
+        ['queryPermission', [{ mode: 'readwrite' }]],
+        ['requestPermission', [{ mode: 'readwrite' }]],
+      ])
+      const { task: sent } = startMessages(h)[0]
+      assert.deepEqual(
+        [
+          sent.fileHandle,
+          'directLayout' in sent,
+          'directoryHandle' in sent,
+          'partsName' in sent,
+        ],
+        [file.handle, false, false, false],
+      )
+    }
+  })
+})
+
+describe('start() · the parts directory of a start that fails', () => {
+  /** 目录模式、库的缺省（分块直写）的一套装置，选择器给出 `dir` */
+  function chunked() {
+    const h = createHarness({ writeMode: undefined })
+    const dir = newDirectory(h)
+    h.pickers.directory = dir.handle
+    return { h, dir }
+  }
+  /** 占位文件与分块目录都清掉了 */
+  function assertNothingLeft(/** @type {any} */ dir) {
+    const placeholder = dir.file('demo.bin')
+    assert.equal(placeholder.exists, false)
+    // 同一个目录里第二次启动拿到的还是同一个假文件对象，日志是累加的：只看最后一次
+    assert.deepEqual(placeholder.log().at(-1), 'remove')
+    assert.deepEqual(callsOf(dir).at(-1), ['removeEntry', [PARTS]])
+    assert.equal(dir.directories.size, 0)
+  }
+
+  test('an error answer of the worker removes the empty parts directory together with the placeholder', async () => {
+    // TC-171：prepare 的错误应答
+    const { h, dir } = chunked()
+    h.pool.script.start = () => {
+      throw new DownloadError('ERR_STORAGE', 'quota exceeded')
+    }
+    await expectDownloadError(h.manager.start(directoryTask()), 'ERR_STORAGE')
+    assertNothingLeft(dir)
+    // 失败之后同一个 id 可以再启动：又建了一个分块目录，又清掉
+    await expectDownloadError(h.manager.start(directoryTask()), 'ERR_STORAGE')
+    assertNothingLeft(dir)
+    assert.equal(
+      dir
+        .log()
+        .filter((/** @type {string} */ method) => method === 'removeEntry')
+        .length,
+      2,
+    )
+  })
+
+  test('removes both when the worker fails to load, when it crashes, and when the manager is destroyed', async () => {
+    // TC-171：Worker 加载失败（error 事件 → handleCrash）、crash 通知、destroy()
+    const load = chunked()
+    load.h.pool.script.list = () => []
+    await load.h.manager.listTasks()
+    load.h.worker().onMessage = (/** @type {any} */ message) => {
+      if (message.type === 'start') {
+        load.h.worker().error(new Error('Failed to load module script'))
+      }
+    }
+    await expectDownloadError(
+      load.h.manager.start(directoryTask()),
+      'ERR_WORKER',
+    )
+    assertNothingLeft(load.dir)
+
+    const crash = chunked()
+    crash.h.pool.script.start = 'hang'
+    const waiting = track(crash.h.manager.start(directoryTask()))
+    await crash.h.clock.flush()
+    // 分块目录与占位文件确实都建出来了，消息也发了
+    assert.deepEqual([...crash.dir.directories.keys()], [PARTS])
+    assert.equal(crash.dir.file('demo.bin').exists, true)
+    assert.equal(startMessages(crash.h).length, 1)
+    crash.h.worker().crash(new Error('boom'))
+    await crash.h.clock.flush()
+    assertRejected(waiting, 'ERR_WORKER')
+    assertNothingLeft(crash.dir)
+
+    const destroy = chunked()
+    destroy.h.pool.script.start = 'hang'
+    const pending = track(destroy.h.manager.start(directoryTask()))
+    await destroy.h.clock.flush()
+    assert.deepEqual([...destroy.dir.directories.keys()], [PARTS])
+    destroy.h.manager.destroy()
+    await destroy.h.clock.flush()
+    assertRejected(pending, 'ERR_DESTROYED')
+    assertNothingLeft(destroy.dir)
+  })
+
+  test('a reply of the wrong shape is ERR_PROTOCOL and removes both; a postMessage failure removes both', async () => {
+    const shaped = chunked()
+    shaped.h.pool.script.start = () => ({ nope: true })
+    await expectDownloadError(
+      shaped.h.manager.start(directoryTask()),
+      'ERR_PROTOCOL',
+    )
+    assertNothingLeft(shaped.dir)
+
+    // 载荷发不出去（例如 headers 里带了函数）：这条请求立刻失败，照样清理。
+    // `get` 已经发出去了（Worker 就是它建出来的）；之后的 postMessage 一律抛 DataCloneError
+    const clone = chunked()
+    const pending = track(clone.h.manager.start(directoryTask()))
+    clone.h.worker().postMessageError = new DOMException(
+      'could not be cloned',
+      'DataCloneError',
+    )
+    await clone.h.clock.flush()
+    assertRejected(pending, 'ERR_INVALID_TASK')
+    // 归类成使用方的任务描述有问题；原始异常不随应答传回，所以只看文案
+    assert.match(
+      /** @type {DownloadError} */ (pending.reason).message,
+      /structured-cloned/,
+    )
+    assert.equal(startMessages(clone.h).length, 0)
+    assertNothingLeft(clone.dir)
+  })
+
+  test('ERR_FILE_IN_USE comes before any parts directory is created', async () => {
+    // TC-171 的 ERR_FILE_IN_USE：另一个启动中的任务手里正是刚建出来的占位文件
+    const h = createHarness({ writeMode: undefined })
+    const stale = newFile(h)
+    h.pool.script.start = 'hang'
+    const a = track(h.manager.start(newTask(stale, { id: 'A' })))
+    await h.clock.flush()
+    const dir = newDirectory(h)
+    dir.onCreate = () => stale
+    // 不靠 await：冲突检查若被放过，B 的 start() 照常发出去并挂在脚本上，那样要等到测试超时才发现
+    const b = track(
+      h.manager.start(directoryTask({ id: 'B', directoryHandle: dir.handle })),
+    )
+    await h.clock.flush()
+    assertRejected(b, 'ERR_FILE_IN_USE')
+    assert.deepEqual(stale.log(), ['getFile', 'isSameEntry', 'remove'])
+    assert.equal(stale.exists, false)
+    // 分块目录在句柄冲突检查之后才建：这时还没有建，目录里也没有多出任何东西
+    assert.deepEqual(
+      callsOf(dir).map(([method]) => method),
+      ['queryPermission', 'getFileHandle', 'getFileHandle'],
+    )
+    assert.equal(dir.directories.size, 0)
+    assert.equal(a.settled, false)
+  })
+
+  test('cleanup does not depend on createdNow: a file taken with overwrite and a file given by handle both lose the empty parts directory', async () => {
+    // TC-172：这两类任务的 createdNow 是假，原文件不删
+    const h = createHarness({ writeMode: undefined })
+    h.pool.script.start = () => {
+      throw new DownloadError('ERR_STORAGE', 'quota exceeded')
+    }
+    // overwrite: true：拿到的是目录里原有的文件
+    const dir = newDirectory(h, {
+      files: [{ name: 'demo.bin', content: 'old' }],
+    })
+    h.pickers.directory = dir.handle
+    await expectDownloadError(
+      h.manager.start(directoryTask({ overwrite: true })),
+      'ERR_STORAGE',
+    )
+    // 原文件不动：只有定 owned 时读了一次，没有 remove
+    assert.deepEqual(dir.file('demo.bin').log(), ['getFile'])
+    assert.equal(new TextDecoder().decode(dir.file('demo.bin').content), 'old')
+    assert.deepEqual(callsOf(dir).at(-1), ['removeEntry', [PARTS]])
+    assert.equal(dir.directories.size, 0)
+
+    // 同时给两个句柄：目标文件是使用方给的
+    const kept = existingFile(h, { content: 'old' })
+    const target = newDirectory(h)
+    await expectDownloadError(
+      h.manager.start(
+        newTask(kept, { id: 'task-2', directoryHandle: target.handle }),
+      ),
+      'ERR_STORAGE',
+    )
+    assert.deepEqual(kept.log(), ['getFile'])
+    assert.equal(new TextDecoder().decode(kept.content), 'old')
+    assert.deepEqual(callsOf(target).at(-1), ['removeEntry', [PARTS]])
+    assert.equal(target.directories.size, 0)
+  })
+
+  test('a failure of getDirectoryHandle for the parts directory is classified like openInDirectory, and leaves nothing behind', async () => {
+    // TC-173
+    /** @type {[unknown, string][]} 每一项是「注入的异常」与它对应的错误码 */
+    const cases = [
+      [new TypeError('Name must not contain "/"'), 'ERR_INVALID_TASK'],
+      [
+        new DOMException('Permission denied', 'NotAllowedError'),
+        'ERR_PERMISSION_DENIED',
+      ],
+      [
+        new DOMException('Read-only file system', 'NoModificationAllowedError'),
+        'ERR_PERMISSION_DENIED',
+      ],
+      [
+        new DOMException('The user aborted a request.', 'AbortError'),
+        'ERR_PICKER_ABORTED',
+      ],
+    ]
+    for (const [failure, code] of cases) {
+      const h = createHarness({ writeMode: undefined })
+      const dir = newDirectory(h)
+      h.pickers.directory = dir.handle
+      dir.failWhen = (/** @type {string} */ method) =>
+        method === 'getDirectoryHandle'
+          ? /** @type {Error} */ (failure)
+          : undefined
+      const error = await expectDownloadError(
+        h.manager.start(directoryTask()),
+        code,
+      )
+      assert.equal(error.cause, failure)
+      assert.equal(startMessages(h).length, 0)
+      // 占位文件删掉了；分块目录没有建出来，也就没有 removeEntry
+      assert.deepEqual(
+        callsOf(dir).map(([method]) => method),
+        [
+          'queryPermission',
+          'getFileHandle',
+          'getFileHandle',
+          'getDirectoryHandle',
+        ],
+      )
+      assert.deepEqual(dir.file('demo.bin').log(), ['remove'])
+      assert.equal(dir.directories.size, 0)
+    }
+  })
+
+  test('the uuid comes from env.crypto, or else from the global crypto; without randomUUID it is ERR_NOT_SUPPORTED', async () => {
+    // TC-179 ④ 的末句
+    const h = createHarness({ writeMode: undefined })
+    const dir = newDirectory(h)
+    h.pickers.directory = dir.handle
+    delete h.env.crypto
+    await h.manager.start(directoryTask())
+    const { partsName } = startMessages(h)[0].task
+    assert.match(partsName, /^demo\.bin\.[0-9a-f]{8}\.parts$/)
+    assert.deepEqual([...dir.directories.keys()], [partsName])
+    h.worker().event('completed', { id: 'task-1', task: TASK })
+    // 上一个任务下完之后目标文件由使用方删掉了，同一个名字可以再启动
+    dir.file('demo.bin').exists = false
+
+    // 环境里的 crypto 没有 randomUUID：不建目录，占位文件照删，不发消息
+    h.env.crypto = {}
+    await expectDownloadError(
+      h.manager.start(directoryTask()),
+      'ERR_NOT_SUPPORTED',
+    )
+    assert.deepEqual([...dir.directories.keys()], [partsName])
+    assert.equal(dir.file('demo.bin').exists, false)
+    assert.equal(startMessages(h).length, 1)
+  })
+
+  test('keeps the parts directory, like the placeholder, when the reply times out; a late error reply removes both', async () => {
+    // TC-171：ERR_TIMEOUT 不清理（迟到的应答仍可能让任务启动）
+    const { h, dir } = chunked()
+    h.pool.script.start = 'hang'
+    const pending = track(h.manager.start(directoryTask()))
+    for (let steps = 0; !pending.settled && steps < 20; steps++) {
+      await h.clock.advance(100)
+    }
+    assertRejected(pending, 'ERR_TIMEOUT')
+    assert.deepEqual([...dir.directories.keys()], [PARTS])
+    assert.equal(dir.file('demo.bin').exists, true)
+    assert.equal(dir.log().includes('removeEntry'), false)
+
+    // 迟到的错误应答：两个都清掉
+    const [{ requestId }] = startMessages(h)
+    h.worker().reply(requestId, {
+      ok: false,
+      error: new DownloadError('ERR_STORAGE'),
+    })
+    await h.clock.flush()
+    assertNothingLeft(dir)
+  })
+
+  test('a late success reply lets the task start and leaves the parts directory alone', async () => {
+    const { h, dir } = chunked()
+    h.pool.script.start = 'hang'
+    const pending = track(h.manager.start(directoryTask()))
+    for (let steps = 0; !pending.settled && steps < 20; steps++) {
+      await h.clock.advance(100)
+    }
+    const { seen } = collect(h.manager)
+    seen.length = 0
+    h.worker().reply(startMessages(h)[0].requestId, {
+      ok: true,
+      result: startedReply('task-1', { resumed: true }),
+    })
+    assert.equal(seen[0][0], 'started')
+    assert.deepEqual([...dir.directories.keys()], [PARTS])
+    assert.equal(dir.file('demo.bin').exists, true)
+    assert.equal(dir.log().includes('removeEntry'), false)
+  })
+})
+
+describe('cancel() · the parts directory', () => {
+  test('a chunked direct record gets removeParts under the three forms of cancel; other records never do', async () => {
+    // TC-174
+    /** @type {[string, Record<string, any>][]} */
+    const layouts = [
+      ['chunked', { writeMode: 'direct', directLayout: 'chunked' }],
+      ['single-file', { writeMode: 'direct', directLayout: 'single-file' }],
+      ['buffered', { writeMode: 'buffered', directLayout: null }],
+      ['a record without the new fields', {}],
+    ]
+    /** @type {[string, { removeFile: boolean } | undefined][]} */
+    const forms = [
+      ['no options', undefined],
+      ['removeFile: true', { removeFile: true }],
+      ['removeFile: false', { removeFile: false }],
+    ]
+    for (const [layout, fields] of layouts) {
+      for (const owned of [true, false]) {
+        for (const [form, options] of forms) {
+          const h = createHarness()
+          const file = newFile(h)
+          // 记录上带着目录句柄与分块目录名：是不是分块直写只看 directLayout
+          const dir = newDirectory(h)
+          h.pool.script.get = () => ({
+            task: {
+              ...TASK,
+              fileHandle: file.handle,
+              owned,
+              directoryHandle: dir.handle,
+              partsName: PARTS,
+              ...fields,
+            },
+            chunks: [],
+          })
+          echoCancel(h)
+          const reply = await h.manager.cancel('task-1', options)
+          // 缺省等于记录的 owned；只有分块直写的记录带 removeParts
+          const removeFile = options === undefined ? owned : options.removeFile
+          assert.deepEqual(
+            cancelRequests(h),
+            [[removeFile, layout === 'chunked' ? true : undefined]],
+            `${layout}, owned ${owned}, ${form}`,
+          )
+          assert.deepEqual(
+            reply,
+            layout === 'chunked'
+              ? { fileRemoved: removeFile, partsRemoved: true }
+              : { fileRemoved: removeFile },
+          )
+        }
+      }
+    }
+  })
+
+  test('when the directory permission cannot be had, the parts directory is kept and reported as kept, without rejecting', async () => {
+    // TC-175：① 用户拒绝 ② 没有用户手势 ③ removeFile: false 时照样先确认目录
+    const h = createHarness()
+    echoCancel(h)
+    // ① 用户在权限框里拒绝：分块目录不删，目标文件照删
+    const refused = newDirectory(h, {
+      permission: { readwrite: 'prompt' },
+      requestOutcome: 'denied',
+    })
+    storeChunkedRecord(h, newFile(h), refused, { owned: true })
+    assert.deepEqual(await h.manager.cancel('task-1'), {
+      fileRemoved: true,
+      partsRemoved: false,
+    })
+    assert.deepEqual(callsOf(refused), [
+      ['queryPermission', [{ mode: 'readwrite' }]],
+      ['requestPermission', [{ mode: 'readwrite' }]],
+    ])
+    // ② 没有用户手势：requestPermission() 直接抛错
+    const gestureless = newDirectory(h, {
+      permission: { readwrite: 'prompt' },
+    })
+    gestureless.fail.requestPermission = new DOMException(
+      'Permission request blocked: no user activation',
+      'NotAllowedError',
+    )
+    storeChunkedRecord(h, newFile(h), gestureless, { owned: true })
+    assert.deepEqual(await h.manager.cancel('task-1'), {
+      fileRemoved: true,
+      partsRemoved: false,
+    })
+    // ③ removeFile: false：只确认目录，分块目录照删，文件不被碰
+    const quiet = newDirectory(h, { permission: { readwrite: 'prompt' } })
+    const kept = newFile(h)
+    storeChunkedRecord(h, kept, quiet, { owned: true })
+    assert.deepEqual(await h.manager.cancel('task-1', { removeFile: false }), {
+      fileRemoved: false,
+      partsRemoved: true,
+    })
+    assert.deepEqual(callsOf(quiet), [
+      ['queryPermission', [{ mode: 'readwrite' }]],
+      ['requestPermission', [{ mode: 'readwrite' }]],
+    ])
+    assert.deepEqual(kept.log(), [])
+    assert.deepEqual(cancelRequests(h), [
+      [true, false],
+      [true, false],
+      [false, true],
+    ])
+  })
+
+  test('cancel confirms the directory before the file, and only the directory when the file stays', async () => {
+    // TC-176 ①②。变异：把 cancel() 里两次确认的顺序对调，这条失败
+    for (const linked of [false, true]) {
+      const h = createHarness()
+      echoCancel(h)
+      const dir = newDirectory(h, { permission: { readwrite: 'prompt' } })
+      const file = newFile(h, { permission: { readwrite: 'prompt' } })
+      storeChunkedRecord(h, file, dir)
+      const log = permissionLog(dir, file, { linked })
+      assert.deepEqual(await h.manager.cancel('task-1'), {
+        fileRemoved: true,
+        partsRemoved: true,
+      })
+      const expected = [
+        'dir:queryPermission',
+        'dir:requestPermission',
+        'file:queryPermission',
+      ]
+      if (!linked) expected.push('file:requestPermission')
+      assert.deepEqual(log, expected)
+    }
+    // ② removeFile: false：只有目录那一次
+    const h = createHarness()
+    echoCancel(h)
+    const dir = newDirectory(h, { permission: { readwrite: 'prompt' } })
+    const file = newFile(h, { permission: { readwrite: 'prompt' } })
+    storeChunkedRecord(h, file, dir)
+    const log = permissionLog(dir, file)
+    assert.deepEqual(await h.manager.cancel('task-1', { removeFile: false }), {
+      fileRemoved: false,
+      partsRemoved: true,
+    })
+    assert.deepEqual(log, ['dir:queryPermission', 'dir:requestPermission'])
+  })
+
+  test('a refused directory does not stop the file permission from being confirmed: the file goes, the parts stay', async () => {
+    // TC-176 ③
+    const h = createHarness()
+    echoCancel(h)
+    const dir = newDirectory(h, {
+      permission: { readwrite: 'prompt' },
+      requestOutcome: 'denied',
+    })
+    const file = newFile(h, { permission: { readwrite: 'prompt' } })
+    storeChunkedRecord(h, file, dir, { owned: true })
+    const log = permissionLog(dir, file)
+    assert.deepEqual(await h.manager.cancel('task-1'), {
+      fileRemoved: true,
+      partsRemoved: false,
+    })
+    assert.deepEqual(log, [
+      'dir:queryPermission',
+      'dir:requestPermission',
+      'file:queryPermission',
+      'file:requestPermission',
+    ])
+  })
+
+  test('a cancel the worker answers with ERR_ALREADY_RUNNING had confirmed both permissions first, the directory first', async () => {
+    // TC-177：任务在另一个标签页里运行
+    const h = createHarness()
+    const dir = newDirectory(h, { permission: { readwrite: 'prompt' } })
+    const file = newFile(h, { permission: { readwrite: 'prompt' } })
+    storeChunkedRecord(h, file, dir)
+    const log = permissionLog(dir, file)
+    h.pool.script.cancel = () => {
+      throw new DownloadError(
+        'ERR_ALREADY_RUNNING',
+        'Task task-1 is already running in another tab',
+      )
+    }
+    await expectDownloadError(h.manager.cancel('task-1'), 'ERR_ALREADY_RUNNING')
+    assert.deepEqual(log, [
+      'dir:queryPermission',
+      'dir:requestPermission',
+      'file:queryPermission',
+      'file:requestPermission',
+    ])
+    assert.deepEqual(cancelRequests(h), [[true, true]])
+  })
+
+  test('the reply may carry partsRemoved, which must be a boolean; it is passed through', async () => {
+    // TC-178
+    const h = createHarness()
+    h.pool.script.cancel = () => ({ fileRemoved: true, partsRemoved: false })
+    assert.deepEqual(await h.manager.cancel('task-1'), {
+      fileRemoved: true,
+      partsRemoved: false,
+    })
+    h.pool.script.cancel = () => ({
+      fileRemoved: false,
+      outcome: 'completed',
+      partsRemoved: true,
+    })
+    assert.deepEqual(await h.manager.cancel('task-1'), {
+      fileRemoved: false,
+      outcome: 'completed',
+      partsRemoved: true,
+    })
+    // 可以缺省：返回值里也没有这个键
+    h.pool.script.cancel = () => ({ fileRemoved: true })
+    const reply = await h.manager.cancel('task-1')
+    assert.deepEqual(reply, { fileRemoved: true })
+    assert.equal('partsRemoved' in reply, false)
+    // 不是布尔值：按协议错误处理
+    for (const partsRemoved of ['x', 'true', 0, null, {}]) {
+      h.pool.script.cancel = () => ({ fileRemoved: true, partsRemoved })
+      await expectDownloadError(h.manager.cancel('task-1'), 'ERR_PROTOCOL')
+    }
+  })
+
+  test('a record whose file is complete: removeFile defaults to true and both permissions are confirmed; with removeFile: false only the directory', async () => {
+    // TC-181：带 assembled 标记的分块直写记录，owned 为真
+    const h = createHarness()
+    echoCancel(h)
+    const dir = newDirectory(h, { permission: { readwrite: 'prompt' } })
+    const file = newFile(h, { permission: { readwrite: 'prompt' } })
+    storeChunkedRecord(h, file, dir, {
+      owned: true,
+      fileSize: 10,
+      loaded: 10,
+      mergedSize: 10,
+      savedSize: 10,
+      assembled: true,
+    })
+    const log = permissionLog(dir, file)
+    // ① 不传选项：文件已完整也照 owned 删，先目录后文件
+    assert.deepEqual(await h.manager.cancel('task-1'), {
+      fileRemoved: true,
+      partsRemoved: true,
+    })
+    assert.deepEqual(log, [
+      'dir:queryPermission',
+      'dir:requestPermission',
+      'file:queryPermission',
+      'file:requestPermission',
+    ])
+    // ② removeFile: false：只确认目录
+    dir.permission.readwrite = 'prompt'
+    file.permission.readwrite = 'prompt'
+    log.length = 0
+    assert.deepEqual(await h.manager.cancel('task-1', { removeFile: false }), {
+      fileRemoved: false,
+      partsRemoved: true,
+    })
+    assert.deepEqual(log, ['dir:queryPermission', 'dir:requestPermission'])
+    assert.deepEqual(cancelRequests(h), [
+      [true, true],
+      [false, true],
+    ])
+  })
+})
+
+describe('toPublicTask()', () => {
+  test('getTask(), listTasks() and pause() pass the writing-mode fields through and strip the handles', async () => {
+    // TC-180
+    const h = createHarness()
+    const detail = {
+      ...TASK,
+      fileHandle: newFile(h).handle,
+      owned: true,
+      writeMode: 'direct',
+      directLayout: 'chunked',
+      savedSize: 30,
+      assembled: true,
+      directoryHandle: newDirectory(h).handle,
+      partsName: PARTS,
+    }
+    h.pool.script.get = () => ({ task: detail, chunks: [] })
+    h.pool.script.list = () => [detail]
+    h.pool.script.pause = () => ({ task: detail })
+    const expected = {
+      ...TASK,
+      writeMode: 'direct',
+      directLayout: 'chunked',
+      savedSize: 30,
+      assembled: true,
+    }
+    assert.deepEqual(await h.manager.getTask('task-1'), expected)
+    assert.deepEqual(await h.manager.listTasks(), [expected])
+    assert.deepEqual(await h.manager.pause('task-1'), expected)
+  })
+})
+
+describe('partsDirectoryName()', () => {
+  test('is <prefix>.<8 hex digits>.parts; the prefix is at most 48 UTF-8 bytes and never splits a character', () => {
+    // TC-179
+    const bytes = (/** @type {string} */ text) =>
+      new TextEncoder().encode(text).byteLength
+    const uuid = '3b241101-e2bb-4255-8caf-4136c566a962'
+    assert.equal(
+      partsDirectoryName('demo.bin', uuid),
+      'demo.bin.3b241101.parts',
+    )
+    // 取的是去掉连字符之后的前 8 位
+    assert.equal(partsDirectoryName('x', UUID), `x.${UUID_TAG}.parts`)
+    // 边界：恰好 48 字节整个留下，第 49 个字节不要
+    const edge = `${'a'.repeat(48)}.3b241101.parts`
+    assert.equal(partsDirectoryName('a'.repeat(48), uuid), edge)
+    assert.equal(bytes(edge), 63)
+    assert.equal(partsDirectoryName('a'.repeat(49), uuid), edge)
+    // 2 字节的字符同理：46 个 a 加一个 é 恰好 48 字节；47 个 a 之后放不下，整个不要
+    assert.equal(
+      partsDirectoryName('a'.repeat(46) + 'é', uuid),
+      `${'a'.repeat(46)}é.3b241101.parts`,
+    )
+    assert.equal(
+      partsDirectoryName('a'.repeat(47) + 'é', uuid),
+      `${'a'.repeat(47)}.3b241101.parts`,
+    )
+    // 100 个汉字：每个 3 字节，16 个恰好 48
+    assert.equal(
+      partsDirectoryName('汉'.repeat(100), uuid),
+      `${'汉'.repeat(16)}.3b241101.parts`,
+    )
+    // 不切开一个字符：47 个 a 之后是一个 4 字节的 emoji，放不下就整个不要
+    const emoji = `${'a'.repeat(47)}.3b241101.parts`
+    assert.equal(partsDirectoryName('a'.repeat(47) + '😀' + 'b', uuid), emoji)
+    assert.equal(
+      partsDirectoryName('😀'.repeat(13), uuid),
+      `${'😀'.repeat(12)}.3b241101.parts`,
+    )
+    // 整个名字不超过 63 字节，也不带路径分隔符
+    for (const name of [
+      '',
+      'a',
+      'a'.repeat(48),
+      'a'.repeat(47) + 'é',
+      '汉'.repeat(100),
+      '😀'.repeat(13),
+    ]) {
+      const result = partsDirectoryName(name, uuid)
+      assert.ok(bytes(result) <= 63, name)
+      assert.ok(result.endsWith('.3b241101.parts'), result)
+      assert.equal(/[/\\]/.test(result), false, result)
+    }
+  })
+})
+
 /* ------------------------- T12：manager 与真实 core 的进程内联调 ------------------------- */
 
 /** @typedef {import('./helpers/fake-worker.js').FakeWorker} FakeWorker */
@@ -3090,6 +4232,7 @@ function createIntegration(options = {}) {
         ...fullEnv(),
         setTimeout: clock.setTimer,
         clearTimeout: clock.clearTimer,
+        crypto: FAKE_CRYPTO,
       },
       ...managerOptions,
     })
@@ -3814,5 +4957,252 @@ describe('manager × real core, in process', () => {
     const snapshot = await driveToValue(h.clock, other.pause('task-1'))
     assert.deepEqual(snapshot, await owner.getTask('task-1'))
     await driveToValue(h.clock, owner.cancel('task-1'))
+  })
+})
+
+/* -------------- T5（第二期）：写入方式经真实 core 的联调 -------------- */
+
+describe('manager × real core, in process · writing modes', () => {
+  /** 一条目录模式的任务：`demo.bin`，30 MiB，10 MiB 一片 */
+  function directoryJob(/** @type {Uint8Array} */ content) {
+    return {
+      id: 'task-1',
+      url: URL_,
+      fileName: 'demo.bin',
+      fileSize: content.byteLength,
+      chunkSize: CHUNK,
+    }
+  }
+
+  test('a directory-mode task runs from start to completed as chunked direct writing', async () => {
+    // TC-182
+    const h = createIntegration()
+    const content = content30()
+    const { server } = h.serve(content)
+    const dir = /** @type {any} */ (createFakeDirectory())
+    const manager = h.createManager({
+      pickDirectory: () => Promise.resolve(dir.handle),
+    })
+    const events = collect(manager)
+    const first = await manager.start(directoryJob(content))
+    assert.deepEqual(
+      [first.writeMode, first.directLayout, first.assembled, first.savedSize],
+      ['direct', 'chunked', false, 0],
+    )
+    const started = events.of('started')[0]
+    assert.deepEqual(
+      [started.task.writeMode, started.task.directLayout],
+      ['direct', 'chunked'],
+    )
+    // 发给 Worker 的 start 消息；占位文件已建，分块目录建在它旁边
+    const { task: sent } = startMessagesOf(h)[0]
+    const partsName = sent.partsName
+    assert.deepEqual(
+      [
+        sent.writeMode,
+        sent.directLayout,
+        sent.directoryHandle,
+        typeof partsName,
+      ],
+      ['direct', 'chunked', dir.handle, 'string'],
+    )
+    assert.deepEqual(
+      [
+        dir.file('demo.bin').exists,
+        dir.file('demo.bin').size,
+        [...dir.directories.keys()],
+      ],
+      [true, 0, [partsName]],
+    )
+
+    const completed = await until(h.clock, () => events.of('completed')[0])
+    const { task } = completed
+    assert.deepEqual(
+      [
+        task.writeMode,
+        task.directLayout,
+        task.assembled,
+        task.loaded,
+        task.savedSize,
+        task.mergedSize,
+        task.bufferedSize,
+      ],
+      [
+        'direct',
+        'chunked',
+        true,
+        content.byteLength,
+        content.byteLength,
+        content.byteLength,
+        0,
+      ],
+    )
+    // 分块直写：chunks 表自始至终没有分片
+    assert.deepEqual(h.memory.chunkStarts('task-1'), [])
+    assert.equal(h.memory.putChunksBytes, 0)
+    // 拼接完：目标文件内容正确，分块目录删干净，记录删掉，没有留下打开的流
+    assertSameBytes(dir.file('demo.bin').content, content)
+    assert.equal(dir.directories.size, 0)
+    assert.equal(dir.openStreams(), 0)
+    assert.equal(h.memory.task('task-1'), undefined)
+    assert.deepEqual(await manager.listTasks(), [])
+    assert.deepEqual(terminalsOf(events), [['completed', 'task-1']])
+    assert.deepEqual(rangesOf(server), [
+      [0, CHUNK - 1],
+      [CHUNK, 2 * CHUNK - 1],
+      [2 * CHUNK, 3 * CHUNK - 1],
+    ])
+  })
+
+  test('resuming a chunked direct task keeps the parts written before, refuses a different writeMode, and asks only for the rest', async () => {
+    // TC-167（联调的那一半）
+    const h = createIntegration()
+    const content = content30()
+    const { server, options } = h.serve(content, {
+      failStarts: [CHUNK],
+      failStatus: 401,
+    })
+    const dir = /** @type {any} */ (createFakeDirectory())
+    const manager = h.createManager({
+      pickDirectory: () => Promise.resolve(dir.handle),
+    })
+    const events = collect(manager)
+    await manager.start(directoryJob(content))
+    const paused = await until(h.clock, () => events.of('paused')[0])
+    assert.equal(paused.error.code, 'ERR_HTTP')
+    // 两端的两片各写满一个窗口、已经提交；中间那一片是 401。目标文件还是空的占位文件
+    assert.deepEqual(
+      [
+        paused.task.loaded,
+        paused.task.savedSize,
+        paused.task.mergedSize,
+        paused.task.assembled,
+      ],
+      [2 * CHUNK, 2 * CHUNK, CHUNK, false],
+    )
+    const partsName = startMessagesOf(h)[0].task.partsName
+    const parts = /** @type {any} */ (dir.dir(partsName))
+    assert.ok(parts, 'the parts directory exists')
+    assert.deepEqual([...parts.files.keys()].sort(), ['part-0', 'part-2'])
+    assert.deepEqual(
+      [parts.file('part-0').size, parts.file('part-2').size],
+      [CHUNK, CHUNK],
+    )
+    assert.equal(dir.file('demo.bin').size, 0)
+    assert.deepEqual(h.memory.chunkStarts('task-1'), [])
+    // 对外的快照透出四个新字段，不带句柄与分块目录的名字
+    const [listed] = await manager.listTasks()
+    assert.ok(listed, 'the paused task is still listed')
+    assert.deepEqual(
+      [
+        listed.writeMode,
+        listed.directLayout,
+        listed.savedSize,
+        listed.assembled,
+      ],
+      ['direct', 'chunked', 2 * CHUNK, false],
+    )
+    assert.deepEqual(
+      ['fileHandle', 'owned', 'directoryHandle', 'partsName'].filter(
+        (key) => key in listed,
+      ),
+      [],
+    )
+
+    // 续传时给的 writeMode 与记录不同：Worker 回 ERR_INVALID_TASK，分块目录原样
+    options.failStarts = []
+    const before = server.requests.length
+    await expectDownloadError(
+      manager.start({ id: 'task-1', url: URL_, writeMode: 'buffered' }),
+      'ERR_INVALID_TASK',
+    )
+    assert.equal(startMessagesOf(h).at(-1).task.writeMode, 'buffered')
+    assert.deepEqual([...dir.directories.keys()], [partsName])
+    // 不给 writeMode：消息里没有这个键，也不补落盘机制的键；只请求缺的那一片
+    const resumed = await driveToValue(
+      h.clock,
+      manager.resume('task-1', { url: URL_ }),
+    )
+    assert.equal(resumed.writeMode, 'direct')
+    const again = startMessagesOf(h).at(-1).task
+    assert.deepEqual(
+      ['writeMode', 'directLayout', 'directoryHandle', 'partsName'].map(
+        (key) => key in again,
+      ),
+      [false, false, false, false],
+    )
+    const completed = await until(h.clock, () => events.of('completed')[0])
+    assert.deepEqual(
+      [
+        completed.task.assembled,
+        completed.task.loaded,
+        completed.task.savedSize,
+      ],
+      [true, content.byteLength, content.byteLength],
+    )
+    assert.deepEqual(
+      server.requests
+        .slice(before)
+        .map((request) => [request.start, request.end]),
+      [[CHUNK, 2 * CHUNK - 1]],
+    )
+    assertSameBytes(dir.file('demo.bin').content, content)
+    assert.equal(dir.directories.size, 0)
+    assert.equal(dir.openStreams(), 0)
+    assert.deepEqual(terminalsOf(events), [
+      ['paused', 'task-1'],
+      ['completed', 'task-1'],
+    ])
+  })
+
+  test('cancelling a running chunked direct task removes the parts directory and says so', async () => {
+    const h = createIntegration()
+    const content = content30()
+    h.serve(content, { stallStarts: [0] })
+    const dir = /** @type {any} */ (createFakeDirectory())
+    const manager = h.createManager({
+      pickDirectory: () => Promise.resolve(dir.handle),
+    })
+    const events = collect(manager)
+    await manager.start(directoryJob(content))
+    // 第一片停在在途，另外两片写满了各自的窗口
+    await until(h.clock, () =>
+      events.of('progress').some(({ task }) => task.savedSize === 2 * CHUNK),
+    )
+    assert.equal(dir.directories.size, 1)
+    assert.deepEqual(await driveToValue(h.clock, manager.cancel('task-1')), {
+      fileRemoved: true,
+      partsRemoved: true,
+    })
+    assert.deepEqual(events.of('cancelled'), [
+      { id: 'task-1', fileRemoved: true, partsRemoved: true },
+    ])
+    assert.deepEqual(
+      [dir.file('demo.bin').exists, dir.directories.size, dir.openStreams()],
+      [false, 0, 0],
+    )
+    assert.deepEqual(await manager.listTasks(), [])
+    assert.deepEqual(terminalsOf(events), [['cancelled', 'task-1']])
+  })
+
+  test("a manager created with writeMode: 'buffered' keeps a directory-mode task on buffered writing", async () => {
+    const h = createIntegration()
+    const content = content30()
+    h.serve(content)
+    const dir = /** @type {any} */ (createFakeDirectory())
+    const manager = h.createManager({
+      writeMode: 'buffered',
+      pickDirectory: () => Promise.resolve(dir.handle),
+    })
+    const events = collect(manager)
+    const first = await manager.start(directoryJob(content))
+    assert.deepEqual(
+      [first.writeMode, first.directLayout, first.assembled],
+      ['buffered', null, false],
+    )
+    await until(h.clock, () => events.of('completed')[0])
+    assertSameBytes(dir.file('demo.bin').content, content)
+    assert.equal(dir.directories.size, 0)
+    assert.ok(h.memory.putChunksBytes > 0)
   })
 })

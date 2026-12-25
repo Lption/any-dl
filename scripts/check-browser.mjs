@@ -2055,15 +2055,21 @@ async function reachStopAt(h, id) {
   return event
 }
 
-/** 场景表。此时的 8 个都跑在缓冲写盘上（页面只有这一种写法），断言只取 0.1.0 提供的字段 */
+/**
+ * 场景表。BH-3、BH-4、BH-6 断言的是缓冲写盘的内部状态（`chunks` 表里的分片），所以勾上「用缓冲写盘」跑；
+ * 其余按页面的默认——目录模式的任务是分块直写，另存为的任务在单文件直写的写入端到来之前按缓冲写盘
+ * （T1 的断言只取 0.1.0 提供的字段，这一步不改断言；分块直写的断言由 T6 补）。
+ */
 export const SCENARIOS = /** @type {Scenario[]} */ (
   Object.freeze([
     {
       id: 'BH-3',
-      title: '缓冲写盘：中速 200 MiB，已落库到 50 MiB 时暂停，再继续',
+      title:
+        '缓冲写盘（勾「用缓冲写盘」）：中速 200 MiB，已落库到 50 MiB 时暂停，再继续',
       async run(h) {
         const name = MEDIUM.file
         await h.begin(MEDIUM.search)
+        await h.page.setCheckbox('opt-buffered', true)
         await startDownload(h, name)
         const reached = await reachStopAt(h, name)
         await h.screenshot()
@@ -2087,10 +2093,12 @@ export const SCENARIOS = /** @type {Scenario[]} */ (
     },
     {
       id: 'BH-4',
-      title: '缓冲写盘：中速 200 MiB，已落库到 50 MiB 时刷新页面，再继续',
+      title:
+        '缓冲写盘（勾「用缓冲写盘」）：中速 200 MiB，已落库到 50 MiB 时刷新页面，再继续',
       async run(h) {
         const name = MEDIUM.file
         await h.begin(MEDIUM.search)
+        await h.page.setCheckbox('opt-buffered', true)
         await startDownload(h, name)
         const reached = await reachStopAt(h, name)
         await h.page.reload()
@@ -2126,7 +2134,7 @@ export const SCENARIOS = /** @type {Scenario[]} */ (
     },
     {
       id: 'BH-5',
-      title: '缓冲写盘：中速 200 MiB，下载途中取消并确认',
+      title: '中速 200 MiB，下载途中取消并确认',
       async run(h) {
         const name = MEDIUM.file
         await h.begin(MEDIUM.search)
@@ -2147,10 +2155,11 @@ export const SCENARIOS = /** @type {Scenario[]} */ (
     {
       id: 'BH-6',
       title:
-        '缓冲写盘：中速 200 MiB，下载期间 IndexedDB 的 chunks 表里有分片，下完 sha-256 一致',
+        '缓冲写盘（勾「用缓冲写盘」）：中速 200 MiB，下载期间 IndexedDB 的 chunks 表里有分片，下完 sha-256 一致',
       async run(h) {
         const name = MEDIUM.file
         await h.begin(MEDIUM.search)
+        await h.page.setCheckbox('opt-buffered', true)
         await startDownload(h, name)
         await waitLoaded(h, name, 1)
         // 下载期间读一次库：chunks 表里有分片，一片一条、每片 5 MiB。两次读之间至多又到一批

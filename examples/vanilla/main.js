@@ -180,17 +180,19 @@ export function pageDefaults(search) {
  * @property {DemoFile} file
  * @property {boolean} noSize 不传 `fileSize`，演示自动推断
  * @property {boolean} saveAs 用「另存为」对话框：任务传 `pickerMode: 'save-file'`，不传 `directoryHandle`
+ * @property {boolean} buffered 用缓冲写盘（先存 IndexedDB，再合并进文件）：任务传 `writeMode: 'buffered'`
  */
 
 /**
- * 交给 `start()` 的任务描述。
+ * 交给 `start()` 的任务描述。写入方式不勾「用缓冲写盘」时不传，用库的默认（直接写盘，落盘机制由库按任务
+ * 拿不拿得到目录句柄选）。
  *
  * @param {LaunchOptions} launch
  * @param {{ base: string, search: string, directoryHandle: FileSystemDirectoryHandle | null, overwrite: boolean }} context
  * @returns {DownloadTask}
  */
 export function buildTask(launch, context) {
-  const { file, noSize, saveAs } = launch
+  const { file, noSize, saveAs, buffered } = launch
   /** @type {DownloadTask} */
   const task = {
     id: file.name,
@@ -203,6 +205,7 @@ export function buildTask(launch, context) {
   else if (context.directoryHandle)
     task.directoryHandle = context.directoryHandle
   if (context.overwrite) task.overwrite = true
+  if (buffered) task.writeMode = 'buffered'
   return task
 }
 
@@ -223,7 +226,7 @@ export function buildTask(launch, context) {
  * @property {TaskInfo | null} task 最近一次快照
  * @property {string | null} error 最近一次错误的文案
  * @property {boolean} fileExists 上次启动撞上了 `ERR_FILE_EXISTS`
- * @property {string | null} note 附带说明（文件没有删除、记录被重置）
+ * @property {string | null} note 附带说明（文件或分块目录没有删除、记录被重置、文件已完整的残留任务）
  * @property {number} attempt 最近一次启动尝试的编号
  * @property {RowState} beforeStart 那次尝试之前的状态，失败时回到它
  * @property {boolean} busy 有一个 `pause()` 或 `cancel()` 还没返回
@@ -239,7 +242,7 @@ export function buildTask(launch, context) {
  *   | { type: 'started', task: TaskInfo, reset: boolean }
  *   | { type: 'progress' | 'completed', task: TaskInfo }
  *   | { type: 'paused', task: TaskInfo, reason: 'user' | 'error', error?: unknown }
- *   | { type: 'cancelled', fileRemoved: boolean }
+ *   | { type: 'cancelled', fileRemoved: boolean, partsRemoved?: boolean }
  *   | { type: 'error', task: TaskInfo | null, error: unknown }
  *   | { type: 'restored', task: TaskInfo }
  * } RowEvent
@@ -326,13 +329,19 @@ export function applyEvent(row, event) {
         error: event.reason === 'error' ? describeError(event.error) : null,
         busy: false,
       }
-    case 'cancelled':
+    case 'cancelled': {
+      // 目标文件、分块目录没删掉的各留一句，可以同时出现；都删了（或不是分块直写的任务）没有附注
+      const notes = [
+        event.fileRemoved ? null : '未完成的文件没有删除',
+        event.partsRemoved === false ? '分块目录没有删除' : null,
+      ].filter((/** @type {string | null} */ note) => note !== null)
       return {
         ...row,
         state: 'cancelled',
         busy: false,
-        note: event.fileRemoved ? null : '未完成的文件没有删除',
+        note: notes.length === 0 ? null : notes.join('；'),
       }
+    }
     case 'error':
       return {
         ...row,
@@ -342,7 +351,15 @@ export function applyEvent(row, event) {
         busy: false,
       }
     case 'restored':
-      return { ...row, state: 'paused', task: event.task }
+      return {
+        ...row,
+        state: 'paused',
+        task: event.task,
+        note:
+          event.task.assembled === true
+            ? '文件已完整，点『继续』只清理分块目录（不需要网络）；『取消』会连同文件一起删除'
+            : null,
+      }
     default:
       // `RowEvent` 列全了全部事件，到这里只会是事件类型写错了：行保持不变
       return row
@@ -420,6 +437,39 @@ export function progressText(state, task) {
   const percent =
     fileSize === 0 ? 100 : Math.floor((loaded / fileSize) * 1000) / 10
   return `${formatBytes(loaded)} / ${formatBytes(fileSize)}（${percent}%）`
+}
+
+/**
+ * 任务行的字节一行，按写入方式显示。缓冲写盘：「已合并 A · 已缓冲 B」；直接写盘：「分块直写 · 已保存 A · 未保存 B」
+ * 或「单文件直写 · 已保存 A · 未保存 B」（按 `directLayout`）。A 是 `savedSize`（刷新或崩溃之后不会丢的字节），
+ * B 是 `loaded - savedSize`；已全部保存（`savedSize === loaded`）时只显示「已保存 A」。
+ *
+ * @param {TaskInfo} task
+ * @returns {string}
+ */
+export function bytesText(task) {
+  if (task.writeMode !== 'direct') {
+    return `已合并 ${formatBytes(task.mergedSize)} · 已缓冲 ${formatBytes(task.bufferedSize)}`
+  }
+  const layout = task.directLayout === 'single-file' ? '单文件直写' : '分块直写'
+  const saved = `已保存 ${formatBytes(task.savedSize)}`
+  if (task.savedSize === task.loaded) return `${layout} · ${saved}`
+  const unsaved = formatBytes(task.loaded - task.savedSize)
+  return `${layout} · ${saved} · 未保存 ${unsaved}`
+}
+
+/**
+ * 取消确认框里说后果的那半句。「文件已完整、分块目录没删干净」的任务（`assembled` 为真）取消时缺省连下载完整的
+ * 目标文件一起删，文案要对它属实。判定只看 `assembled`，不看 `loaded === fileSize`：范围齐了而拼接没做成的记录
+ * 也是 `loaded === fileSize`，但它的目标文件还没写出来、取消时缺省不删。
+ *
+ * @param {TaskInfo | null} task
+ * @returns {string}
+ */
+export function cancelConsequence(task) {
+  return task?.assembled === true
+    ? '会删除已经下载完整的文件（只想清理残留，请返回后点『继续』）。'
+    : '会删除未完成的文件。'
 }
 
 /**
@@ -507,8 +557,10 @@ function boot() {
   const taskList = byId('tasks')
   const noSizeBox = /** @type {HTMLInputElement} */ (byId('opt-no-size'))
   const saveAsBox = /** @type {HTMLInputElement} */ (byId('opt-save-as'))
+  const bufferedBox = /** @type {HTMLInputElement} */ (byId('opt-buffered'))
   const dialog = /** @type {HTMLDialogElement} */ (byId('cancel-dialog'))
   const dialogName = byId('cancel-name')
+  const dialogConsequence = byId('cancel-consequence')
 
   /** 缓存的目录句柄：页面生命周期内只弹一次目录选择器 */
   let directoryHandle = /** @type {FileSystemDirectoryHandle | null} */ (null)
@@ -576,10 +628,7 @@ function boot() {
     parts.status.textContent = statusText(model)
     parts.status.className = `status ${model.state}`
     parts.progress.textContent = progressText(model.state, task)
-    parts.bytes.textContent =
-      task === null
-        ? ''
-        : `已合并 ${formatBytes(task.mergedSize)} · 已缓冲 ${formatBytes(task.bufferedSize)}`
+    parts.bytes.textContent = task === null ? '' : bytesText(task)
     if (task !== null && task.fileSize !== null) {
       // 空文件把进度条画满：max 为 0 的进度条显示的是不确定状态
       parts.bar.max = Math.max(task.fileSize, 1)
@@ -679,6 +728,7 @@ function boot() {
       file,
       noSize: noSizeBox.checked,
       saveAs: saveAsBox.checked,
+      buffered: bufferedBox.checked,
     }
     if (row.model.state === 'starting' || row.model.state === 'downloading') {
       // 已经在启动或运行（例如双击）：照样调用，让库给出 ERR_ALREADY_RUNNING。行不动，结果只在通知区提示
@@ -764,13 +814,15 @@ function boot() {
   }
 
   /**
-   * 「取消」先弹确认框。确认之后 `cancel()` 是在确认按钮的点击这个手势里申请删除文件要的权限。
+   * 「取消」先弹确认框，文案按这一行的任务说清楚后果（「文件已完整」的残留任务缺省连文件一起删）。
+   * 确认之后 `cancel()` 是在确认按钮的点击这个手势里申请删除文件要的权限。
    *
    * @param {RowView} row
    */
   function askCancel(row) {
     cancelTarget = row
     dialogName.textContent = row.model.fileName
+    dialogConsequence.textContent = cancelConsequence(row.model.task)
     dialog.returnValue = ''
     dialog.showModal()
   }
@@ -826,8 +878,8 @@ function boot() {
   manager.on('paused', ({ id, task, reason, error }) =>
     update(id, { type: 'paused', task, reason, error }),
   )
-  manager.on('cancelled', ({ id, fileRemoved }) =>
-    update(id, { type: 'cancelled', fileRemoved }),
+  manager.on('cancelled', ({ id, fileRemoved, partsRemoved }) =>
+    update(id, { type: 'cancelled', fileRemoved, partsRemoved }),
   )
   manager.on('error', ({ id, task, error }) =>
     update(id, { type: 'error', task: task ?? null, error }),

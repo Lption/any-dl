@@ -37,6 +37,10 @@
             <input type="checkbox" id="opt-save-as" />
             使用『另存为』对话框
           </label>
+          <label>
+            <input type="checkbox" id="opt-buffered" />
+            用缓冲写盘（先存 IndexedDB，再合并进文件）
+          </label>
         </fieldset>
       </section>
 
@@ -52,7 +56,9 @@
       <!-- 原生确认框：确认按钮的点击是新的用户手势，随后申请删除文件的权限才拿得到 -->
       <form method="dialog">
         <p>
-          取消「<span id="cancel-name"></span>」会删除未完成的文件。确定取消吗？
+          取消「<span id="cancel-name"></span>」<span id="cancel-consequence"
+            >会删除未完成的文件。</span
+          >确定取消吗？
         </p>
         <menu>
           <li>
