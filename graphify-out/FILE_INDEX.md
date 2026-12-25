@@ -703,11 +703,11 @@ tests/ranges.test.js:111  def randomRecord()
 tests/readme.test.js:14  var readme
 tests/readme.test.js:15  var changelog
 tests/readme.test.js:24  var OLD_NAME
-tests/readme.test.js:35  def section()
-tests/readme.test.js:50  def between()
-tests/readme.test.js:64  def row()
-tests/readme.test.js:76  def sentences()
-tests/readme.test.js:85  def occurrences()
+tests/readme.test.js:32  def section()
+tests/readme.test.js:47  def between()
+tests/readme.test.js:61  def row()
+tests/readme.test.js:73  def sentences()
+tests/readme.test.js:82  def occurrences()
 tests/storage.test.js:19  def deleteDatabase()
 tests/storage.test.js:40  def withStore()
 tests/storage.test.js:56  def openBareDatabase()

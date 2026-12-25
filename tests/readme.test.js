@@ -8,7 +8,7 @@ import { TERMINAL_EVENTS, WORKER_EVENTS } from '../src/protocol.js'
 
 /**
  * README 是对外的主要文档。这里守住它与实现之间最容易走样的几处：错误码表、事件名、默认值，
- * 以及写入方式、升级须知里使用方必须知道的那几句（0.2.0 起）。
+ * 以及写入方式上使用方必须知道的那几句（0.2.0 起）。
  * 断言都按表格的行首、标题行来找（文件受 `npm run format:check` 约束，形状是定的）。
  */
 const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8')
@@ -18,13 +18,10 @@ const changelog = readFileSync(
 )
 
 /**
- * 包的旧名字。这里拼出来而不写全：仓库里写全旧名字的地方只应有两处——README 升级须知的改名那一条、
- * CHANGELOG 的 0.1.0 条目；测试文件自己不该是命中之一。
+ * 包的旧名字。这里拼出来而不写全：仓库里写全旧名字的地方只应有一处——CHANGELOG 的 0.1.0 条目；
+ * 测试文件自己不该是命中之一。
  */
 const OLD_NAME = ['large', 'file', 'download', 'in', 'web'].join('-')
-
-/** 升级须知第 ⑤ 条的起头：它要单独成行，旧包名只允许出现在这一行里 */
-const RENAME_ITEM = '包名改成 `any-dl`'
 
 /**
  * README 里一节的内容：从 `heading` 这一行标题到下一个二级标题
@@ -124,7 +121,6 @@ describe('README.md', () => {
 
   it('is named any-dl throughout: the title, the install address, the import styles', () => {
     // 改名提交：标题、安装命令、`git clone` 与 `cd`、正文与示例里的包名与子路径都换成了新名字。
-    // 旧包名只允许出现在升级须知的改名那一条里，由下一条用例守（文档那一步起）
     assert.equal(/^# (.*)$/m.exec(readme)?.[1], 'any-dl')
     assert.ok(
       readme.includes('npm install git+https://github.com/Lption/any-dl.git'),
@@ -137,57 +133,17 @@ describe('README.md', () => {
     assert.ok(readme.includes("from 'any-dl'\n"))
     // 「工作方式」里的库名跟着包名改
     assert.ok(readme.includes('库名 `any-dl`'))
+    // 全文没有旧包名（英文简介里的描述不是名字，本来也不含它）
+    assert.equal(readme.includes(OLD_NAME), false)
   })
 
-  it('mentions the old package name only in the rename item of the upgrade notes', () => {
-    // 使用方要靠那一条才知道该手动清理的旧库叫什么（旧包名一次、旧库名一次）；别处不许再出现旧名字
-    const lines = readme
-      .split('\n')
-      .filter((line) => line.includes(RENAME_ITEM))
-    assert.equal(
-      lines.length,
-      1,
-      'the rename item must sit on a line of its own',
-    )
-    // 单独成行：序号之后就是「包名改成 `any-dl`」
-    assert.match(lines[0], /^\d+\. 包名改成 `any-dl`/)
-    const item = lines[0].slice(lines[0].indexOf(RENAME_ITEM))
-    assert.equal(occurrences(item, OLD_NAME), 2)
-    assert.equal(occurrences(readme, OLD_NAME) - occurrences(item, OLD_NAME), 0)
-  })
-
-  it('has five upgrade notes; the last one is the rename and the old database', () => {
-    const notes = section('## 升级须知')
-    const items = [...notes.matchAll(/^\d+\. (.+)$/gm)].map((match) => match[1])
-    assert.equal(items.length, 5)
-    assert.ok(items.every((item) => item.length > 0))
-    // 选回原来的做法
-    assert.ok(notes.includes("`writeMode: 'buffered'`"))
-    // ① 目录模式下 start() 多一类失败
-    assert.ok(
-      items[0].includes('分块目录') &&
-        items[0].includes('`ERR_INVALID_TASK`') &&
-        items[0].includes('`ERR_PERMISSION_DENIED`'),
-    )
-    // ② 取消时的权限顺序与 partsRemoved
-    assert.ok(
-      items[1].includes('先对目录句柄确认权限') &&
-        items[1].includes('`partsRemoved`') &&
-        items[1].includes('`fileRemoved`'),
-    )
-    // ③ 「正在写入磁盘」变长
-    assert.ok(items[2].includes('正在写入磁盘'))
-    // ④ 刷新后重新确认目录权限（不说「可能」）
-    assert.ok(items[3].includes('重新确认目录权限'))
-    assert.equal(
-      items.slice(0, 4).some((item) => item.includes('可能')),
-      false,
-    )
-    // ⑤ 改名与旧库清理
-    assert.ok(items[4].startsWith(RENAME_ITEM))
-    assert.ok(items[4].includes('旧库名下的任务记录不再被读取'))
-    assert.ok(items[4].includes('`ERR_TASK_NOT_FOUND`'))
-    assert.ok(items[4].includes('需要手动删除'))
+  it('has no upgrade notes: no such section, and no mention of it elsewhere', () => {
+    // 0.1.0 没有使用方，README 不为它写升级说明（2026-12-26 的裁决）；
+    // 仍是现行行为的事实（默认直接写盘、`writeMode: 'buffered'` 选回、刷新后重新确认目录权限）
+    // 在「特性」「工作方式」「API」「限制」里说明，由各自的用例守
+    assert.equal(/^## 升级须知$/m.test(readme), false)
+    // 别处也不指向它：一句「见升级须知」指向的是一个不存在的章节
+    assert.equal(occurrences(readme, '升级须知'), 0)
   })
 
   it('describes the three ways of writing and what a reload costs in each', () => {
@@ -438,16 +394,18 @@ describe('CHANGELOG.md', () => {
     // overwrite 的替换时机、错误码的扩大、改名、CI 触发（release 与 feat/** 的推送上都跑）
     assert.ok(changed.includes('`overwrite: true` 的替换时机'))
     assert.ok(changed.includes('`ERR_INCOMPLETE`'))
+    // 改名那一条写新包名、库名与锁前缀，不写旧包名的字面，也不指向 README（那里没有升级须知）
     assert.ok(
-      changed.includes('`any-dl:`') && changed.includes('README 的升级须知'),
+      changed.includes('包名改成 `any-dl`') && changed.includes('`any-dl:`'),
     )
+    assert.equal(occurrences(changelog, '升级须知'), 0)
     assert.ok(changed.includes('`release` 与 `feat/**`'))
     // 刷新之后留下的交换文件
     assert.ok(changed.includes('`.crswap`') && changed.includes('本库不清理它'))
   })
 
   it('keeps the old package name only in the 0.1.0 entry', () => {
-    // 0.1.0 条目是当时的记录，不回改；0.2.0 条目里只说「旧包名」，字面在 README 的升级须知里
+    // 0.1.0 条目是当时的记录，不回改；0.2.0 条目里不写旧包名的字面，README 里也没有它
     assert.equal(occurrences(changelog, OLD_NAME), 2)
     assert.equal(
       occurrences(
