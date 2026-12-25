@@ -5,9 +5,10 @@ import { EventEmitter } from 'node:events'
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { after, before, describe, test } from 'node:test'
 
+import { CONSTANTS } from '../src/defaults.js'
 import { DownloadError } from '../src/errors.js'
 import {
   PAGE_BRIDGE,
@@ -27,6 +28,8 @@ import {
 const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url))
 /** 当前 Node 的主版本号：脚本要求 22 及以上，低于它时命令行先因为版本以 2 退出 */
 const NODE_MAJOR = Number(process.versions.node.split('.')[0])
+/** 仓库里 `src/defaults.js` 的地址：页面桥在页面里按 `/src/defaults.js` 导入它，测试传这个（`file:` 地址） */
+const DEFAULTS_URL = pathToFileURL(join(REPO_ROOT, 'src/defaults.js')).href
 
 describe('scripts/check-browser.mjs (the parts that touch no browser)', () => {
   /** 放假的浏览器可执行文件的临时目录 */
@@ -126,11 +129,28 @@ describe('scripts/check-browser.mjs (the parts that touch no browser)', () => {
   })
 
   describe('the scenario table', () => {
-    test('has the eight scenarios of this step, in order, each with { id, title, run }', () => {
-      // T1：BH-3 至 BH-7、BH-12 至 BH-14 的缓冲写盘版本（T6 补到 16 个，T10 补到 20 个）
+    test('has the sixteen scenarios of this step, in order, each with { id, title, run }', () => {
+      // T1：BH-3 至 BH-7、BH-12 至 BH-14 的缓冲写盘版本（8 个）→ T6：补上分块直写的，16 个 → T10：补到 20 个
       assert.deepEqual(
         SCENARIOS.map((scenario) => scenario.id),
-        ['BH-3', 'BH-4', 'BH-5', 'BH-6', 'BH-7', 'BH-12', 'BH-13', 'BH-14'],
+        [
+          'BH-1',
+          'BH-2',
+          'BH-3',
+          'BH-4',
+          'BH-5',
+          'BH-6',
+          'BH-7',
+          'BH-8',
+          'BH-9',
+          'BH-10',
+          'BH-11',
+          'BH-12',
+          'BH-13',
+          'BH-14',
+          'BH-19',
+          'BH-20',
+        ],
       )
       for (const scenario of SCENARIOS) {
         assert.equal(typeof scenario.id, 'string')
@@ -144,14 +164,29 @@ describe('scripts/check-browser.mjs (the parts that touch no browser)', () => {
       const skipped = SCENARIOS.filter(
         (scenario) => !quick.includes(scenario),
       ).map((scenario) => scenario.id)
-      // BH-2 还不在表里（T6 才加）：这时什么都不跳过；加进来之后只有它被跳过
-      assert.deepEqual(
-        skipped,
-        SCENARIOS.map((scenario) => scenario.id).filter((id) => id === 'BH-2'),
-      )
+      // 只有 1200 MiB 的 BH-2 被跳过（TC-197：输出里没有 BH-2，其余的都在）
+      assert.deepEqual(skipped, ['BH-2'])
+      assert.equal(quick.length, SCENARIOS.length - 1)
       // 不带 --quick 时一个不少
       assert.equal(selectScenarios().length, SCENARIOS.length)
       assert.equal(selectScenarios({ quick: false }).length, SCENARIOS.length)
+    })
+
+    test('BH-2 and BH-19, which download 1200 MiB, get a time limit of their own', () => {
+      // 其余场景共用一个上限（5 分钟）；这两个要下 1200 MiB，上限单独给、比共用的那个大
+      const limits = SCENARIOS.filter(
+        (scenario) => scenario.timeoutMs !== undefined,
+      )
+      assert.deepEqual(
+        limits.map((scenario) => scenario.id),
+        ['BH-2', 'BH-19'],
+      )
+      for (const scenario of limits) {
+        assert.ok(
+          /** @type {number} */ (scenario.timeoutMs) > 5 * 60 * 1000,
+          scenario.id,
+        )
+      }
     })
   })
 
@@ -354,25 +389,43 @@ describe('scripts/check-browser.mjs (the parts that touch no browser)', () => {
       assert.equal(typeof view.showDirectoryPicker, 'function')
       assert.equal(typeof view.showSaveFilePicker, 'function')
       const check = view.__check
-      for (const name of [
-        'sha256Of',
-        'sha256',
-        'fileSize',
-        'entryInfo',
-        'removeEntry',
-        'idbCounts',
-        'idbChunkRanges',
-        'idbClear',
-        'findPartsDirectory',
-        'seedPartsSubdir',
-        'removePartsSubdir',
-        'reset',
-        'since',
-        'resetEvents',
-        'hasManager',
-      ]) {
-        assert.equal(typeof check[name], 'function', name)
+      // 多一个少一个都要在这里改：辅助函数是场景与页面之间唯一的接口
+      assert.deepEqual(
+        Object.keys(check).sort(),
+        [
+          'armPauseWhenFull',
+          'constants',
+          'damageParts',
+          'entryInfo',
+          'events',
+          'fileSize',
+          'hasManager',
+          'idbChunkRanges',
+          'idbClear',
+          'idbCounts',
+          'manager',
+          'partsDirectoryNames',
+          'partsFiles',
+          'removeEntry',
+          'removePartsDirectory',
+          'removePartsSubdir',
+          'reset',
+          'resetEvents',
+          'seedPartsSubdir',
+          'sha256',
+          'sha256Of',
+          'since',
+          'startSampler',
+          'stopSampler',
+        ].sort(),
+      )
+      // `events` 是数组，`manager` 是取值器（此时还没有 manager）：其余都是函数
+      for (const name of Object.keys(check)) {
+        if (name !== 'events' && name !== 'manager') {
+          assert.equal(typeof check[name], 'function', name)
+        }
       }
+      assert.deepEqual(check.events, [])
       assert.equal(check.hasManager(), false)
       // 另存为的替换：在 OPFS 根目录里建出或取回同名文件；没有建议文件名就是类型错
       /** @type {unknown[][]} */
@@ -484,6 +537,563 @@ describe('scripts/check-browser.mjs (the parts that touch no browser)', () => {
           `${size} bytes`,
         )
       }
+    })
+  })
+
+  describe('the page bridge on a fake OPFS', () => {
+    /**
+     * 一个假的 OPFS：目录与文件都在内存里，句柄的形状与浏览器一致。文件句柄有 `getFile()`（给出 `Blob`）与
+     * `createWritable()`——不带 `keepExistingData`：写入先落在草稿里，`close()` 时整体替换，`abort()` 不动；目录句柄有
+     * `entries()`、`getDirectoryHandle(name, { create })`、`getFileHandle(name, { create })`、`removeEntry(name, { recursive })`。
+     * 非空目录不递归删不掉（`InvalidModificationError`），与 `tests/helpers/fake-fs.js` 是同一条规则，BH-20 靠它。
+     * 文件的内容是 `0, 1, 2, …`（按字节取模），核对「截短之后剩下的是开头那一段」用得上。
+     *
+     * @returns {any} `{ handle, add, mkdir, remove, read, paths }`：根目录句柄；放一个指定大小的文件；放一个目录；
+     *   删掉一个条目；读出一个文件的内容（没有时 `undefined`）；按路径列出全部文件
+     */
+    const fakeOpfs = () => {
+      /** @type {any} */
+      const root = { kind: 'directory', entries: new Map() }
+      const notFound = () => new DOMException('not found', 'NotFoundError')
+      /** @type {(name: string, node: any) => any} */
+      const toHandle = (name, node) => {
+        if (node.kind === 'file') {
+          return {
+            kind: 'file',
+            name,
+            getFile: async () => {
+              if (node.unreadable) throw new Error('busy')
+              return new Blob([node.data])
+            },
+            createWritable: async () => {
+              /** @type {Uint8Array[]} */
+              const written = []
+              return {
+                write: async (/** @type {Uint8Array} */ data) => {
+                  written.push(data.slice())
+                },
+                close: async () => {
+                  const size = written.reduce(
+                    (sum, part) => sum + part.length,
+                    0,
+                  )
+                  const all = new Uint8Array(size)
+                  let at = 0
+                  for (const part of written) {
+                    all.set(part, at)
+                    at += part.length
+                  }
+                  node.data = all
+                },
+                abort: async () => {},
+              }
+            },
+          }
+        }
+        return {
+          kind: 'directory',
+          name,
+          async *entries() {
+            for (const [child, entry] of node.entries) {
+              yield [child, toHandle(child, entry)]
+            }
+          },
+          getDirectoryHandle: async (
+            /** @type {string} */ child,
+            /** @type {{ create?: boolean } | undefined} */ options,
+          ) => {
+            const found = node.entries.get(child)
+            if (found !== undefined && found.kind !== 'directory') {
+              throw new DOMException('not a directory', 'TypeMismatchError')
+            }
+            if (found === undefined) {
+              if (options?.create !== true) throw notFound()
+              const created = { kind: 'directory', entries: new Map() }
+              node.entries.set(child, created)
+              return toHandle(child, created)
+            }
+            return toHandle(child, found)
+          },
+          getFileHandle: async (
+            /** @type {string} */ child,
+            /** @type {{ create?: boolean } | undefined} */ options,
+          ) => {
+            const found = node.entries.get(child)
+            if (found !== undefined && found.kind !== 'file') {
+              throw new DOMException('not a file', 'TypeMismatchError')
+            }
+            if (found === undefined) {
+              if (options?.create !== true) throw notFound()
+              const created = { kind: 'file', data: new Uint8Array() }
+              node.entries.set(child, created)
+              return toHandle(child, created)
+            }
+            return toHandle(child, found)
+          },
+          removeEntry: async (
+            /** @type {string} */ child,
+            /** @type {{ recursive?: boolean } | undefined} */ options,
+          ) => {
+            const found = node.entries.get(child)
+            if (found === undefined) throw notFound()
+            if (
+              found.kind === 'directory' &&
+              found.entries.size > 0 &&
+              options?.recursive !== true
+            ) {
+              throw new DOMException('not empty', 'InvalidModificationError')
+            }
+            node.entries.delete(child)
+          },
+        }
+      }
+      /**
+       * @param {string} path
+       * @param {() => any} make
+       */
+      const place = (path, make) => {
+        const parts = path.split('/')
+        const name = /** @type {string} */ (parts.pop())
+        let node = root
+        for (const part of parts) {
+          let next = node.entries.get(part)
+          if (next === undefined) {
+            next = { kind: 'directory', entries: new Map() }
+            node.entries.set(part, next)
+          }
+          node = next
+        }
+        node.entries.set(name, make())
+      }
+      /**
+       * @param {string} path
+       * @returns {any}
+       */
+      const nodeAt = (path) => {
+        let node = root
+        for (const part of path.split('/')) {
+          node = node.entries.get(part)
+          if (node === undefined) break
+        }
+        return node
+      }
+      /**
+       * @param {any} node
+       * @param {string} prefix
+       * @returns {string[]}
+       */
+      const walk = (node, prefix) =>
+        [...node.entries]
+          .flatMap(([name, entry]) =>
+            entry.kind === 'directory'
+              ? walk(entry, `${prefix}${name}/`)
+              : [`${prefix}${name}`],
+          )
+          .sort()
+      return {
+        handle: toHandle('root', root),
+        /**
+         * @param {string} path
+         * @param {number} size
+         * @param {{ unreadable?: boolean }} [options]
+         */
+        add: (path, size, options) => {
+          place(path, () => ({
+            kind: 'file',
+            data: Uint8Array.from({ length: size }, (_, k) => k % 251),
+            unreadable: options?.unreadable === true,
+          }))
+        },
+        /** @param {string} path */
+        mkdir: (path) => {
+          place(path, () => ({ kind: 'directory', entries: new Map() }))
+        },
+        /** @param {string} path */
+        remove: (path) => {
+          const parts = path.split('/')
+          const name = /** @type {string} */ (parts.pop())
+          /** @type {any} */
+          let node = root
+          for (const part of parts) node = node.entries.get(part)
+          node.entries.delete(name)
+        },
+        /** @param {string} path */
+        read: (path) => {
+          const node = nodeAt(path)
+          return node?.kind === 'file' ? node.data.slice() : undefined
+        },
+        paths: () => walk(root, ''),
+      }
+    }
+
+    /**
+     * 一个假的页面全局对象：装好页面桥，OPFS 根目录是 `opfs.handle`。
+     *
+     * @param {any} opfs
+     * @returns {any}
+     */
+    const pageOn = (opfs) => {
+      /** @type {any} */
+      const view = {
+        navigator: { storage: { getDirectory: async () => opfs.handle } },
+      }
+      pageBridge(view, DEFAULTS_URL)
+      return view
+    }
+
+    /**
+     * 一个假的 IndexedDB：只有库自己那一个，事务一开就完成；记下每个事务清了哪些表。
+     *
+     * @returns {{ api: any, cleared: string[] }}
+     */
+    const fakeIndexedDb = () => {
+      /** @type {string[]} */
+      const cleared = []
+      const db = {
+        close() {},
+        transaction: () => {
+          /** @type {any} */
+          const tx = {
+            objectStore: (/** @type {string} */ store) => ({
+              clear: () => {
+                cleared.push(store)
+              },
+            }),
+          }
+          Object.defineProperty(tx, 'oncomplete', {
+            set: (/** @type {() => void} */ done) => {
+              queueMicrotask(done)
+            },
+            get: () => undefined,
+          })
+          return tx
+        },
+      }
+      return {
+        cleared,
+        api: {
+          databases: async () => [{ name: CONSTANTS.DB_NAME }],
+          open: () => {
+            /** @type {any} */
+            const request = {}
+            queueMicrotask(() => {
+              request.result = db
+              request.onsuccess?.()
+            })
+            return request
+          },
+        },
+      }
+    }
+
+    /**
+     * 一个假的 manager：只记 `pause()` 被谁调过，事件监听器按类型交给测试去触发。
+     *
+     * @param {string[]} pauses
+     * @returns {{ manager: any, listeners: Record<string, (payload: unknown) => void> }}
+     */
+    const fakeManager = (pauses) => {
+      /** @type {Record<string, (payload: unknown) => void>} */
+      const listeners = {}
+      return {
+        listeners,
+        manager: {
+          on: (
+            /** @type {string} */ type,
+            /** @type {(payload: unknown) => void} */ listener,
+          ) => {
+            listeners[type] = listener
+          },
+          pause: async (/** @type {string} */ id) => {
+            pauses.push(id)
+          },
+        },
+      }
+    }
+
+    test('partsDirectoryNames() and partsFiles(): directories ending with .parts, and only the files inside', async () => {
+      const opfs = fakeOpfs()
+      // 放的顺序与名字的顺序不一样：交出来的是排过序的
+      opfs.add('b.2.parts/part-0', 5)
+      opfs.add('a.1abcd1234.parts/part-1', 30)
+      opfs.add('a.1abcd1234.parts/part-0', 20)
+      opfs.mkdir('a.1abcd1234.parts/seeded-by-check')
+      opfs.add('a.1abcd1234.parts/seeded-by-check/seed.bin', 3)
+      opfs.add('notes.txt', 1)
+      opfs.mkdir('plain')
+      // 名字里有 .parts 但不是结尾：不算
+      opfs.mkdir('c.3.parts.bak')
+      opfs.add('d.4.parts/part-9', 1)
+      const check = pageOn(opfs).__check
+      assert.deepEqual(await check.partsDirectoryNames(), [
+        'a.1abcd1234.parts',
+        'b.2.parts',
+        'd.4.parts',
+      ])
+      // 子目录不列；按名字排序
+      assert.deepEqual(await check.partsFiles('a.1abcd1234.parts'), [
+        { name: 'part-0', size: 20 },
+        { name: 'part-1', size: 30 },
+      ])
+      assert.deepEqual(await check.partsFiles('b.2.parts'), [
+        { name: 'part-0', size: 5 },
+      ])
+      // 一个都没有：空数组，不是错；要列的目录不在了才是错
+      assert.deepEqual(
+        await pageOn(fakeOpfs()).__check.partsDirectoryNames(),
+        [],
+      )
+      await assert.rejects(check.partsFiles('gone.parts'), {
+        name: 'NotFoundError',
+      })
+    })
+
+    test('seedPartsSubdir() and removePartsDirectory(): what the library cannot remove, the script cleans up', async () => {
+      const opfs = fakeOpfs()
+      opfs.add('x.12345678.parts/part-0', 10)
+      opfs.add('target.bin', 10)
+      const check = pageOn(opfs).__check
+      // 库删分块目录只删文件、不递归：种下一个带文件的子目录之后，不递归的 removeEntry() 必然失败
+      assert.deepEqual(await check.seedPartsSubdir(), {
+        parts: 'x.12345678.parts',
+      })
+      assert.deepEqual(opfs.paths(), [
+        'target.bin',
+        'x.12345678.parts/part-0',
+        'x.12345678.parts/seeded-by-check/seed.bin',
+      ])
+      const partsDir = await opfs.handle.getDirectoryHandle('x.12345678.parts')
+      await assert.rejects(partsDir.removeEntry('seeded-by-check'), {
+        name: 'InvalidModificationError',
+      })
+      // 收尾：先清掉种下的子目录，再删分块目录；交出根目录里还剩的分块目录
+      assert.deepEqual(await check.removePartsDirectory(), [])
+      assert.deepEqual(opfs.paths(), ['target.bin'])
+      // 已经没有了：什么都不做
+      assert.deepEqual(await check.removePartsDirectory(), [])
+      // 没有分块目录时还要种：脚本自己的问题，直接抛
+      await assert.rejects(
+        pageOn(fakeOpfs()).__check.seedPartsSubdir(),
+        /no parts directory/,
+      )
+    })
+
+    test('damageParts(): removes and truncates part files, and reports what it did', async () => {
+      const parts = 'd.90abcdef.parts'
+      const opfs = fakeOpfs()
+      for (const k of [0, 1, 2]) opfs.add(`${parts}/part-${k}`, 1000)
+      const check = pageOn(opfs).__check
+      assert.deepEqual(
+        await check.damageParts({
+          remove: ['part-0'],
+          truncate: { 'part-1': 0.5 },
+        }),
+        {
+          removed: ['part-0'],
+          truncated: [{ name: 'part-1', before: 1000, after: 500 }],
+        },
+      )
+      assert.deepEqual(await check.partsFiles(parts), [
+        { name: 'part-1', size: 500 },
+        { name: 'part-2', size: 1000 },
+      ])
+      // 截短之后留下的是开头的那一段
+      const head = opfs.read(`${parts}/part-1`)
+      assert.equal(head.length, 500)
+      assert.deepEqual(
+        [...head],
+        Array.from({ length: 500 }, (_, k) => k % 251),
+      )
+      // 两样都是可选的
+      assert.deepEqual(await check.damageParts({}), {
+        removed: [],
+        truncated: [],
+      })
+      assert.deepEqual(await check.damageParts({ remove: ['part-2'] }), {
+        removed: ['part-2'],
+        truncated: [],
+      })
+      // 要动的文件不在了、分块目录不在了：直接抛，场景当场失败，不悄悄跳过
+      await assert.rejects(check.damageParts({ remove: ['part-9'] }), {
+        name: 'NotFoundError',
+      })
+      await assert.rejects(
+        pageOn(fakeOpfs()).__check.damageParts({ remove: ['part-0'] }),
+        /no parts directory/,
+      )
+    })
+
+    test('startSampler()/stopSampler(): what the root and the parts directories held, added up until stopped', async () => {
+      const opfs = fakeOpfs()
+      opfs.add('target.bin', 100)
+      opfs.add('u.11111111.parts/part-2', 5)
+      opfs.add('u.11111111.parts/part-0', 10)
+      opfs.add('u.11111111.parts/part-1', 20)
+      const view = pageOn(opfs)
+      /** @type {(() => void)[]} */
+      const ticks = []
+      let cleared = 0
+      view.setInterval = (/** @type {() => void} */ tick) => {
+        ticks.push(tick)
+        return 7
+      }
+      view.clearInterval = () => {
+        cleared += 1
+      }
+      const check = view.__check
+      const EMPTY = {
+        samples: 0,
+        peakBytes: 0,
+        maxCrswapBytes: 0,
+        partFiles: [],
+        maxPartFiles: 0,
+        partsDirectories: [],
+        errors: 0,
+      }
+      // 没有采样器在跑：给一份全零的
+      assert.deepEqual(await check.stopSampler(), EMPTY)
+      assert.equal(await check.startSampler(5), 5)
+      /** 让采样器跑一趟：假的文件系统只在微任务里干活，等一小会儿就完 */
+      const sampleOnce = async () => {
+        ticks[ticks.length - 1]()
+        await new Promise((resolve) => setTimeout(resolve, 30))
+      }
+      await sampleOnce()
+      // 采样途中目录变了：目标文件没了、两个分块文件被删、来了一个交换文件、名字排在前面的第二个分块目录、
+      // 一个与分块无关的目录。这一趟比上一趟小，分块文件也比上一趟少
+      opfs.remove('target.bin')
+      opfs.remove('u.11111111.parts/part-2')
+      opfs.remove('u.11111111.parts/part-1')
+      opfs.add('u.11111111.parts/.part-1.crswap', 40)
+      opfs.add('t.00000000.parts/part-0', 5)
+      opfs.add('plain/notes.txt', 1)
+      await sampleOnce()
+      // 采到两次；总大小与分块文件数取峰值（交换文件算在大小里，别的目录里的文件不算）；见过的分块文件、
+      // 分块目录去重、升序；交换文件不算分块文件
+      assert.deepEqual(await check.stopSampler(), {
+        samples: 2,
+        peakBytes: 135,
+        maxCrswapBytes: 40,
+        partFiles: ['part-0', 'part-1', 'part-2'],
+        maxPartFiles: 3,
+        partsDirectories: ['t.00000000.parts', 'u.11111111.parts'],
+        errors: 0,
+      })
+      assert.equal(cleared, 1)
+      assert.deepEqual(await check.stopSampler(), EMPTY)
+      // 读不到大小的文件按 0 计、记一次读不到（交换文件被流占着时会这样）
+      const busy = fakeOpfs()
+      busy.add('a.parts/part-0', 10)
+      busy.add('target.bin', 7, { unreadable: true })
+      const busyView = pageOn(busy)
+      busyView.setInterval = view.setInterval
+      busyView.clearInterval = view.clearInterval
+      await busyView.__check.startSampler(5)
+      ticks[ticks.length - 1]()
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      assert.deepEqual(await busyView.__check.stopSampler(), {
+        ...EMPTY,
+        samples: 1,
+        peakBytes: 10,
+        partFiles: ['part-0'],
+        maxPartFiles: 1,
+        partsDirectories: ['a.parts'],
+        errors: 1,
+      })
+      // 整趟都列不了目录（下载刚结束、分块目录正被删掉）：这一趟作废，记一次，不算采样
+      const gone = pageOn(fakeOpfs())
+      gone.setInterval = view.setInterval
+      gone.clearInterval = view.clearInterval
+      gone.navigator.storage.getDirectory = async () => {
+        throw new Error('gone')
+      }
+      await gone.__check.startSampler(5)
+      ticks[ticks.length - 1]()
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      assert.deepEqual(await gone.__check.stopSampler(), {
+        ...EMPTY,
+        errors: 1,
+      })
+    })
+
+    test('armPauseWhenFull(): pauses that one task, once, at the progress that says loaded === fileSize', async () => {
+      const view = pageOn(fakeOpfs())
+      /** @type {string[]} */
+      const pauses = []
+      const { manager, listeners } = fakeManager(pauses)
+      view.__dlManager = manager
+      const check = view.__check
+      // 登记之前有没有别的登记，如实告诉脚本
+      assert.equal(check.armPauseWhenFull('a.bin'), false)
+      assert.equal(check.armPauseWhenFull('a.bin'), true)
+      check.resetEvents()
+      /** @param {string} id @param {number} loaded @param {number} fileSize */
+      const progress = (id, loaded, fileSize) => {
+        listeners.progress({ id, task: { id, loaded, fileSize } })
+      }
+      progress('a.bin', 10, 100)
+      progress('b.bin', 100, 100)
+      listeners.completed({
+        id: 'a.bin',
+        task: { id: 'a.bin', loaded: 100, fileSize: 100 },
+      })
+      assert.deepEqual(pauses, [])
+      // 满了：替用户点暂停；只点一次
+      progress('a.bin', 100, 100)
+      progress('a.bin', 100, 100)
+      assert.deepEqual(pauses, ['a.bin'])
+      // 上一次的登记已经用掉
+      assert.equal(check.armPauseWhenFull('c.bin'), false)
+      // pause() 拒绝（例如任务刚好结束了）：收集器不受影响，也不留下没人处理的拒绝
+      manager.pause = async () => {
+        throw new DownloadError('ERR_NOT_FOUND')
+      }
+      progress('c.bin', 5, 5)
+      progress('c.bin', 5, 5)
+      assert.equal(check.since(0).length, 7)
+    })
+
+    test('reset(keep): removes every other entry, clears the two tables, the collector and an armed pause', async () => {
+      const opfs = fakeOpfs()
+      opfs.add('demo-1200MiB.bin', 1200)
+      opfs.add('demo-10MiB.bin', 10)
+      opfs.add('x.12345678.parts/part-0', 5)
+      opfs.mkdir('plain')
+      const view = pageOn(opfs)
+      const indexedDB = fakeIndexedDb()
+      view.indexedDB = indexedDB.api
+      /** @type {string[]} */
+      const pauses = []
+      const { manager, listeners } = fakeManager(pauses)
+      view.__dlManager = manager
+      const check = view.__check
+      check.armPauseWhenFull('a.bin')
+      // 还没满的进度：收集器记下事件，代点的暂停还登记着
+      listeners.progress({
+        id: 'a.bin',
+        task: { id: 'a.bin', loaded: 1, fileSize: 2 },
+      })
+      assert.equal(check.since(0).length, 1)
+      // `keep` 里的留下，其余的（文件、目录）删掉；返回删掉的个数
+      assert.equal(await check.reset(['demo-1200MiB.bin']), 3)
+      assert.deepEqual(opfs.paths(), ['demo-1200MiB.bin'])
+      assert.deepEqual(indexedDB.cleared, ['tasks', 'chunks'])
+      assert.equal(check.since(0).length, 0)
+      // 代点的暂停随页面状态一起撤掉：之后满了也不点
+      listeners.progress({
+        id: 'a.bin',
+        task: { id: 'a.bin', loaded: 2, fileSize: 2 },
+      })
+      assert.deepEqual(pauses, [])
+      // 不给 `keep`：全删
+      assert.equal(await check.reset(), 1)
+      assert.deepEqual(opfs.paths(), [])
+      assert.deepEqual(indexedDB.cleared, [
+        'tasks',
+        'chunks',
+        'tasks',
+        'chunks',
+      ])
     })
   })
 

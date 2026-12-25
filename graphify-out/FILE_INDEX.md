@@ -3,14 +3,14 @@
 由 Graphify 0.9.131 的代码图谱生成，不要手工修改；图谱更新后重新生成。
 行号是符号定义所在的行。它是线索，事实以代码为准。
 
-## 文件一览（54 个文件，642 个符号）
+## 文件一览（54 个文件，664 个符号）
 
 每个文件一行：路径和符号数、最前面的几个符号、它在仓库内的依赖（导入、被导入、使用方）。
 
 - `.github/workflows/ci.yml`（19） ｜ name、on、push、branches、pull_request、permissions、contents、jobs、…
 - `eslint.config.js`（1） ｜ baseLanguage ｜ 导入：`package.json`
 - `examples/vanilla/demo-content.mjs`（14） ｜ BLOCK_SIZE、PIECE_SIZE、DEMO_FILES、demoFileNamed()、sfc32()、blockRandom()、fillBlock()、scratch、… ｜ 被导入：`examples/vanilla/server.mjs`、`scripts/check-browser.mjs`、`tests/example-server.test.js` ｜ 使用方：`examples/vanilla/server.mjs`、`tests/example-server.test.js`
-- `examples/vanilla/main.js`（32） ｜ vanilla/main.js、AUTH_HEADERS、FAULT_KEYS、parseFileList()、downloadUrl()、pageDefaults()、buildTask()、newRow()、… ｜ 导入：`src/errors.js`、`src/index.js`、`src/manager.js`、`src/types.js` ｜ 被导入：`tests/example-server.test.js` ｜ 使用方：`tests/example-server.test.js`
+- `examples/vanilla/main.js`（32） ｜ vanilla/main.js、AUTH_HEADERS、FAULT_KEYS、parseFileList()、downloadUrl()、pageDefaults()、buildTask()、newRow()、… ｜ 导入：`src/errors.js`、`src/index.js`、`src/manager.js`、`src/types.js` ｜ 被导入：`scripts/check-browser.mjs`、`tests/example-server.test.js` ｜ 使用方：`tests/example-server.test.js`
 - `examples/vanilla/server.mjs`（19） ｜ EXAMPLE_DIR、SRC_DIR、HttpError、HttpError.constructor()、sendJson()、readGet()、integerParam()、flagParam()、… ｜ 导入：`examples/vanilla/demo-content.mjs`、`node:http`、`src/defaults.js` ｜ 被导入：`scripts/check-browser.mjs`、`tests/example-server.test.js` ｜ 使用方：`scripts/check-browser.mjs`、`tests/example-server.test.js`
 - `examples/vite/download.worker.js`（0） ｜  ｜ 被导入：`examples/vite/main.js`
 - `examples/vite/main.js`（3） ｜ vite/main.js、support、report() ｜ 导入：`examples/vite/download.worker.js`
@@ -21,9 +21,9 @@
 - `node:net`（0） ｜  ｜ 被导入：`tests/example-server.test.js`
 - `node:worker_threads`（0） ｜  ｜ 被导入：`scripts/check-worker-bundle.mjs`
 - `package.json`（40） ｜ name、version、description、license、author、type、main、exports、… ｜ 被导入：`eslint.config.js`、`tests/dependencies.test.js`、`tests/storage.test.js`、`tests/worker-entry.test.js`
-- `scripts/check-browser.mjs`（87） ｜ MAC_CANDIDATES、LINUX_NAMES、WINDOWS_KEYS、WINDOWS_SUBDIRS、isExecutable()、findOnPath()、findChrome()、QUICK_SKIP、… ｜ 导入：`examples/vanilla/demo-content.mjs`、`examples/vanilla/server.mjs`、`node:child_process`、`node:http` ｜ 被导入：`tests/check-browser.test.js` ｜ 使用方：`tests/check-browser.test.js`
+- `scripts/check-browser.mjs`（107） ｜ MAC_CANDIDATES、LINUX_NAMES、WINDOWS_KEYS、WINDOWS_SUBDIRS、isExecutable()、findOnPath()、findChrome()、QUICK_SKIP、… ｜ 导入：`examples/vanilla/demo-content.mjs`、`examples/vanilla/main.js`、`examples/vanilla/server.mjs`、`node:child_process`、`node:http`、`src/defaults.js` ｜ 被导入：`tests/check-browser.test.js` ｜ 使用方：`tests/check-browser.test.js`
 - `scripts/check-worker-bundle.mjs`（9） ｜ WORKER_MARKERS、CheckError、CheckError.constructor()、listFiles()、toDistPath()、fakeIndexedDbUrl()、probeWorkerChunk()、checkWorkerBundle()、… ｜ 导入：`node:worker_threads` ｜ 被导入：`tests/check-worker-bundle.test.js`
-- `src/defaults.js`（4） ｜ DEFAULTS、CONSTANTS、show()、resolveRunOptions() ｜ 导入：`src/errors.js`、`src/types.js` ｜ 被导入：`examples/vanilla/server.mjs`、`src/manager.js`、`src/worker/chunk.js`、`src/worker/core.js`、`src/worker/direct-chunked.js`、`src/worker/storage.js` 等 14 个 ｜ 使用方：`src/manager.js`、`src/worker/core.js`
+- `src/defaults.js`（4） ｜ DEFAULTS、CONSTANTS、show()、resolveRunOptions() ｜ 导入：`src/errors.js`、`src/types.js` ｜ 被导入：`examples/vanilla/server.mjs`、`scripts/check-browser.mjs`、`src/manager.js`、`src/worker/chunk.js`、`src/worker/core.js`、`src/worker/direct-chunked.js` 等 16 个 ｜ 使用方：`src/manager.js`、`src/worker/core.js`
 - `src/emitter.js`（1） ｜ createEmitter() ｜ 导入：`src/types.js` ｜ 被导入：`src/manager.js`、`tests/protocol.test.js` ｜ 使用方：`src/manager.js`
 - `src/errors.js`（7） ｜ MESSAGES、ERROR_CODES、DownloadError、DownloadError.constructor()、isDownloadError()、toDownloadError()、ignore() ｜ 被导入：`examples/vanilla/main.js`、`src/defaults.js`、`src/index.js`、`src/manager.js`、`src/protocol.js`、`src/types.js` 等 26 个 ｜ 使用方：`examples/vanilla/main.js`、`src/defaults.js`、`src/manager.js`、`src/protocol.js`、`src/worker/chunk.js`、`src/worker/core.js` 等 11 个
 - `src/index.js`（1） ｜ src/index.js ｜ 导入：`src/errors.js`、`src/manager.js` ｜ 被导入：`examples/vanilla/main.js`
@@ -38,7 +38,7 @@
 - `src/worker/merge.js`（6） ｜ nameOf()、fileError()、sizeOnDisk()、commit()、flush()、removeTargetFile() ｜ 导入：`src/errors.js`、`src/types.js`、`src/worker/ranges.js` ｜ 被导入：`src/worker/core.js`、`src/worker/direct-chunked.js`、`tests/direct-chunked.test.js`、`tests/merge.test.js` ｜ 使用方：`src/worker/core.js`、`src/worker/direct-chunked.js`、`tests/merge.test.js`
 - `src/worker/ranges.js`（9） ｜ coalesce()、subtractFrom()、planRanges()、subtract()、pendingRanges()、contiguousPrefix()、prefixLength()、coveredSize()、… ｜ 导入：`src/types.js` ｜ 被导入：`src/worker/core.js`、`src/worker/direct-chunked.js`、`src/worker/direct.js`、`src/worker/merge.js`、`tests/core.test.js`、`tests/direct-chunked.test.js` 等 7 个 ｜ 使用方：`src/worker/core.js`、`src/worker/direct-chunked.js`、`src/worker/direct.js`、`src/worker/merge.js`
 - `src/worker/storage.js`（7） ｜ SCOPE、describe()、storageError()、transact()、ascending()、openDatabase()、createStore() ｜ 导入：`src/defaults.js`、`src/errors.js`、`src/types.js` ｜ 被导入：`src/worker/index.js`、`tests/storage.test.js`、`tests/worker-entry.test.js` ｜ 使用方：`src/worker/index.js`、`tests/storage.test.js`、`tests/worker-entry.test.js`
-- `tests/check-browser.test.js`（4） ｜ REPO_ROOT、NODE_MAJOR、getFileHandle()、on() ｜ 导入：`scripts/check-browser.mjs`、`src/errors.js`
+- `tests/check-browser.test.js`（6） ｜ REPO_ROOT、NODE_MAJOR、getFileHandle()、on()、entries()、close() ｜ 导入：`scripts/check-browser.mjs`、`src/defaults.js`、`src/errors.js`
 - `tests/check-worker-bundle.test.js`（3） ｜ entryChunk()、page()、dist() ｜ 导入：`scripts/check-worker-bundle.mjs`
 - `tests/chunk.test.js`（7） ｜ optionsFor()、setup()、serve()、partial()、requestTimes()、start()、cancel() ｜ 导入：`src/defaults.js`、`src/errors.js`、`src/worker/chunk.js`、`tests/helpers/expect.js`、`tests/helpers/fake-clock.js`、`tests/helpers/fake-fetch.js`
 - `tests/ci-workflow.test.js`（4） ｜ workflow、pkg、runSteps、actions
@@ -244,67 +244,67 @@ package.json:51  var globals@^16.5.0
 package.json:52  var prettier@^3.10.3
 package.json:53  var typescript@^5.9.3
 package.json:54  var vite@^7.3.8
-scripts/check-browser.mjs:36  var MAC_CANDIDATES
-scripts/check-browser.mjs:40  var LINUX_NAMES
-scripts/check-browser.mjs:42  var WINDOWS_KEYS
-scripts/check-browser.mjs:43  var WINDOWS_SUBDIRS
-scripts/check-browser.mjs:68  def isExecutable()
-scripts/check-browser.mjs:85  def findOnPath()
-scripts/check-browser.mjs:102  def findChrome()
-scripts/check-browser.mjs:144  var QUICK_SKIP
-scripts/check-browser.mjs:169  def parseArgs()
-scripts/check-browser.mjs:206  def selectScenarios()
-scripts/check-browser.mjs:216  var UNCOVERED
-scripts/check-browser.mjs:246  def formatReport()
-scripts/check-browser.mjs:302  def parseRequestLine()
-scripts/check-browser.mjs:333  def createRequestLog()
-scripts/check-browser.mjs:361  def trackInFlight()
-scripts/check-browser.mjs:386  class CdpError
-scripts/check-browser.mjs:391  def CdpError.constructor()
-scripts/check-browser.mjs:408  def fetchJson()
-scripts/check-browser.mjs:439  class Session
-scripts/check-browser.mjs:444  def Session.constructor()
-scripts/check-browser.mjs:454  def Session.send()
-scripts/check-browser.mjs:465  def Session.on()
-scripts/check-browser.mjs:488  def connectCdp()
-scripts/check-browser.mjs:570  class CheckFailure
-scripts/check-browser.mjs:574  def CheckFailure.constructor()
-scripts/check-browser.mjs:589  def withTimeout()
-scripts/check-browser.mjs:617  def waitUntil()
-scripts/check-browser.mjs:638  def describeException()
-scripts/check-browser.mjs:698  def createTab()
-scripts/check-browser.mjs:711  def waitForEvent()
-scripts/check-browser.mjs:839  def chromeArgs()
-scripts/check-browser.mjs:863  def groupAlive()
-scripts/check-browser.mjs:883  def waitForDevToolsPort()
-scripts/check-browser.mjs:922  def launchBrowser()
-scripts/check-browser.mjs:1100  def pageBridge()
-scripts/check-browser.mjs:1147  def openDatabase()
-scripts/check-browser.mjs:1176  def transact()
-scripts/check-browser.mjs:1222  def collect()
-scripts/check-browser.mjs:1229  def idbCounts()
-scripts/check-browser.mjs:1240  def idbChunkRanges()
-scripts/check-browser.mjs:1257  def idbClear()
-scripts/check-browser.mjs:1271  def fileHandle()
-scripts/check-browser.mjs:1288  def fileSize()
-scripts/check-browser.mjs:1294  def entryInfo()
-scripts/check-browser.mjs:1316  def removeEntry()
-scripts/check-browser.mjs:1331  def findPartsDirectory()
-scripts/check-browser.mjs:1351  def seedPartsSubdir()
-scripts/check-browser.mjs:1367  def removePartsSubdir()
-scripts/check-browser.mjs:1385  def reset()
-scripts/check-browser.mjs:1417  def createHash()
-scripts/check-browser.mjs:1428  def compress()
-scripts/check-browser.mjs:1473  def push()
-scripts/check-browser.mjs:1488  def digest()
-scripts/check-browser.mjs:1516  def sha256Of()
-scripts/check-browser.mjs:1533  def sha256()
-scripts/check-browser.mjs:1562  def plain()
-scripts/check-browser.mjs:1633  var PAGE_BRIDGE
-scripts/check-browser.mjs:1643  def demoFile()
-scripts/check-browser.mjs:1653  var MEDIUM
-scripts/check-browser.mjs:1662  var AUTH_HEADERS
-scripts/check-browser.mjs  ……另有 27 个符号未列出，用 `graphify outline scripts/check-browser.mjs` 查看
+scripts/check-browser.mjs:38  var MAC_CANDIDATES
+scripts/check-browser.mjs:42  var LINUX_NAMES
+scripts/check-browser.mjs:44  var WINDOWS_KEYS
+scripts/check-browser.mjs:45  var WINDOWS_SUBDIRS
+scripts/check-browser.mjs:70  def isExecutable()
+scripts/check-browser.mjs:87  def findOnPath()
+scripts/check-browser.mjs:104  def findChrome()
+scripts/check-browser.mjs:146  var QUICK_SKIP
+scripts/check-browser.mjs:171  def parseArgs()
+scripts/check-browser.mjs:208  def selectScenarios()
+scripts/check-browser.mjs:218  var UNCOVERED
+scripts/check-browser.mjs:248  def formatReport()
+scripts/check-browser.mjs:304  def parseRequestLine()
+scripts/check-browser.mjs:335  def createRequestLog()
+scripts/check-browser.mjs:363  def trackInFlight()
+scripts/check-browser.mjs:388  class CdpError
+scripts/check-browser.mjs:393  def CdpError.constructor()
+scripts/check-browser.mjs:410  def fetchJson()
+scripts/check-browser.mjs:441  class Session
+scripts/check-browser.mjs:446  def Session.constructor()
+scripts/check-browser.mjs:456  def Session.send()
+scripts/check-browser.mjs:467  def Session.on()
+scripts/check-browser.mjs:490  def connectCdp()
+scripts/check-browser.mjs:572  class CheckFailure
+scripts/check-browser.mjs:576  def CheckFailure.constructor()
+scripts/check-browser.mjs:591  def withTimeout()
+scripts/check-browser.mjs:619  def waitUntil()
+scripts/check-browser.mjs:640  def describeException()
+scripts/check-browser.mjs:702  def createTab()
+scripts/check-browser.mjs:715  def waitForEvent()
+scripts/check-browser.mjs:853  def chromeArgs()
+scripts/check-browser.mjs:877  def groupAlive()
+scripts/check-browser.mjs:897  def waitForDevToolsPort()
+scripts/check-browser.mjs:936  def launchBrowser()
+scripts/check-browser.mjs:1117  def pageBridge()
+scripts/check-browser.mjs:1167  def openDatabase()
+scripts/check-browser.mjs:1196  def transact()
+scripts/check-browser.mjs:1242  def collect()
+scripts/check-browser.mjs:1249  def idbCounts()
+scripts/check-browser.mjs:1260  def idbChunkRanges()
+scripts/check-browser.mjs:1277  def idbClear()
+scripts/check-browser.mjs:1291  def fileHandle()
+scripts/check-browser.mjs:1308  def fileSize()
+scripts/check-browser.mjs:1314  def entryInfo()
+scripts/check-browser.mjs:1336  def removeEntry()
+scripts/check-browser.mjs:1351  def findPartsDirectory()
+scripts/check-browser.mjs:1361  def partsDirectoryNames()
+scripts/check-browser.mjs:1377  def partsFiles()
+scripts/check-browser.mjs:1404  def seedPartsSubdir()
+scripts/check-browser.mjs:1420  def removePartsSubdir()
+scripts/check-browser.mjs:1441  def removePartsDirectory()
+scripts/check-browser.mjs:1453  def damageParts()
+scripts/check-browser.mjs:1498  def startSampler()
+scripts/check-browser.mjs:1581  def sizeOf()
+scripts/check-browser.mjs:1595  def stopSampler()
+scripts/check-browser.mjs:1620  def reset()
+scripts/check-browser.mjs:1656  def createHash()
+scripts/check-browser.mjs:1667  def compress()
+scripts/check-browser.mjs:1712  def push()
+scripts/check-browser.mjs:1727  def digest()
+scripts/check-browser.mjs  ……另有 47 个符号未列出，用 `graphify outline scripts/check-browser.mjs` 查看
 scripts/check-worker-bundle.mjs:58  var WORKER_MARKERS
 scripts/check-worker-bundle.mjs:75  class CheckError
 scripts/check-worker-bundle.mjs:79  def CheckError.constructor()
@@ -483,10 +483,12 @@ src/worker/storage.js:75  def transact()
 src/worker/storage.js:142  def ascending()
 src/worker/storage.js:153  def openDatabase()
 src/worker/storage.js:197  def createStore()
-tests/check-browser.test.js:27  var REPO_ROOT
-tests/check-browser.test.js:29  var NODE_MAJOR
-tests/check-browser.test.js:381  def getFileHandle()
-tests/check-browser.test.js:406  def on()
+tests/check-browser.test.js:28  var REPO_ROOT
+tests/check-browser.test.js:30  var NODE_MAJOR
+tests/check-browser.test.js:434  def getFileHandle()
+tests/check-browser.test.js:459  def on()
+tests/check-browser.test.js:596  def entries()
+tests/check-browser.test.js:753  def close()
 tests/check-worker-bundle.test.js:34  def entryChunk()
 tests/check-worker-bundle.test.js:42  def page()
 tests/check-worker-bundle.test.js:64  def dist()

@@ -1,17 +1,17 @@
 # Graph Report - large-file-download-in-web  (2026-12-25)
 
 ## Corpus Check
-- 51 files · ~121,005 words
+- 51 files · ~126,805 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 4 file(s) not represented in the graph (top: (none) 4)
 
 ## Summary
-- 718 nodes · 1732 edges · 30 communities (29 shown, 1 thin omitted)
-- Extraction: 97% EXTRACTED · 3% INFERRED · 0% AMBIGUOUS · INFERRED: 48 edges (avg confidence: 0.85)
+- 740 nodes · 1779 edges · 33 communities (31 shown, 2 thin omitted)
+- Extraction: 97% EXTRACTED · 3% INFERRED · 0% AMBIGUOUS · INFERRED: 54 edges (avg confidence: 0.85)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `2a2669eb`
+- Built from commit: `6ff74fb5`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -21,15 +21,15 @@
 - storage.test.js
 - manager.test.js
 - core.js
-- core.js
+- createCore
 - contentOf
 - core.test.js
 - ci.yml
 - ref_node_assert
-- chunk.js
+- check-browser.mjs
 - compilerOptions
 - devDependencies
-- check-browser.mjs
+- check-browser.test.js
 - package.json
 - fake-fetch.js
 - scripts
@@ -41,20 +41,23 @@
 - prettier
 - repository
 - createFakeClock
-- createFakeFile
-- direct-chunked.test.js
-- worker-entry.test.js
+- merge.test.js
+- createHarness
+- guard
 - createHarness
 - expect.js
+- launchBrowser
+- fake-fs.js
+- expect
 
 ## God Nodes (most connected - your core abstractions)
 1. `DownloadError` - 63 edges
 2. `createDownloadManager()` - 48 edges
-3. `toDownloadError()` - 24 edges
-4. `createFakeClock()` - 24 edges
-5. `createCore()` - 23 edges
-6. `createChunkedSink()` - 23 edges
-7. `pageBridge()` - 20 edges
+3. `pageBridge()` - 28 edges
+4. `toDownloadError()` - 24 edges
+5. `createFakeClock()` - 24 edges
+6. `createCore()` - 23 edges
+7. `createChunkedSink()` - 23 edges
 8. `start()` - 20 edges
 9. `boot()` - 19 edges
 10. `contentOf()` - 16 edges
@@ -74,51 +77,51 @@
 ## Import Cycles
 - None detected.
 
-## Communities (30 total, 1 thin omitted)
+## Communities (33 total, 2 thin omitted)
 
 ### Community 0 - "DownloadError"
 Cohesion: 0.08
-Nodes (70): CONSTANTS, DEFAULTS, resolveRunOptions(), show(), createEmitter(), DownloadError, ERROR_CODES, isDownloadError() (+62 more)
+Nodes (71): CONSTANTS, resolveRunOptions(), show(), createEmitter(), DownloadError, ignore(), createDownloadManager(), assertAlive() (+63 more)
 
 ### Community 1 - "example-server.test.js"
 Cohesion: 0.05
 Nodes (74): assertRange(), BLOCK_SIZE, blockRandom(), contentPieces(), contentSlice(), DEMO_FILES, demoFileNamed(), fillBlock() (+66 more)
 
 ### Community 2 - "storage.test.js"
-Cohesion: 0.12
-Nodes (17): bootstrap(), createStore(), describe(), openDatabase(), SCOPE, storageError(), transact(), bytesOf() (+9 more)
+Cohesion: 0.07
+Nodes (29): bootstrap(), install(), createStore(), describe(), openDatabase(), SCOPE, storageError(), transact() (+21 more)
 
 ### Community 3 - "manager.test.js"
 Cohesion: 0.08
-Nodes (10): partsDirectoryName(), assertNothingLeft(), callsOf(), EVENTS, FAKE_CRYPTO, newFile(), newTask(), running() (+2 more)
+Nodes (11): assertNothingLeft(), callsOf(), createIntegration(), EVENTS, FAKE_CRYPTO, fullEnv(), newFile(), newTask() (+3 more)
 
 ### Community 4 - "core.js"
-Cohesion: 0.10
-Nodes (43): toDownloadError(), createChunkedSink(), acceptNow(), assemble(), checkpoint(), commitWindow(), open(), openPartStream() (+35 more)
+Cohesion: 0.06
+Nodes (68): toDownloadError(), acceptChunk(), acquireTaskLock(), announce(), BATCH_ABORTING, bufferedSize(), classify(), commitQueue (+60 more)
 
-### Community 5 - "core.js"
-Cohesion: 0.07
-Nodes (37): isCommand(), serializeError(), acceptChunk(), acquireTaskLock(), announce(), BATCH_ABORTING, bufferedSize(), classify() (+29 more)
+### Community 5 - "createCore"
+Cohesion: 0.14
+Nodes (12): serializeError(), createCore(), claimInterrupt(), cleanup(), idOf(), postInterrupted(), snapshotLeftBehind(), snapshotOf() (+4 more)
 
 ### Community 6 - "contentOf"
-Cohesion: 0.29
-Nodes (7): partial(), chunk(), piece(), bytes(), chunk(), contentOf(), content30()
+Cohesion: 0.22
+Nodes (9): chunk(), createChunkedRig(), piece(), runWriteFailure(), stampRun(), bytes(), chunk(), contentOf() (+1 more)
 
 ### Community 7 - "core.test.js"
 Cohesion: 0.08
-Nodes (10): BUDGET, createChunkedRig(), newRecord(), REPO, runWriteFailure(), seed(), seedAssembled(), seedChunked() (+2 more)
+Nodes (7): BUDGET, newRecord(), REPO, seed(), seedAssembled(), seedChunked(), TERMINAL
 
 ### Community 8 - "ci.yml"
 Cohesion: 0.10
 Nodes (19): runs-on, steps, timeout-minutes, CHROME_NO_SANDBOX, jobs, check, name, on (+11 more)
 
 ### Community 9 - "ref_node_assert"
-Cohesion: 0.09
-Nodes (20): CheckError, checkWorkerBundle(), fakeIndexedDbUrl(), listFiles(), main(), probeWorkerChunk(), toDistPath(), WORKER_MARKERS (+12 more)
+Cohesion: 0.06
+Nodes (33): CheckError, checkWorkerBundle(), fakeIndexedDbUrl(), listFiles(), main(), probeWorkerChunk(), toDistPath(), WORKER_MARKERS (+25 more)
 
-### Community 10 - "chunk.js"
-Cohesion: 0.23
-Nodes (15): ignore(), discard(), dispatch(), downloadChunk(), isRetryable(), isRetryableStatus(), parseContentRange(), readBodyLimited() (+7 more)
+### Community 10 - "check-browser.mjs"
+Cohesion: 0.11
+Nodes (18): AUTH_HEADERS, BIG, collectState(), describeError(), ENDING_TYPES, expectNoRerequest(), LINUX_NAMES, MAC_CANDIDATES (+10 more)
 
 ### Community 11 - "compilerOptions"
 Cohesion: 0.13
@@ -128,17 +131,17 @@ Nodes (14): compilerOptions, allowJs, checkJs, lib, maxNodeModuleJsDepth, module
 Cohesion: 0.15
 Nodes (13): devDependencies, eslint@^9.39.4, fake-indexeddb@^6.2.9, prettier@^3.10.3, @types/node@^22.20.8, typescript@^5.9.3, vite@^7.3.8, eslint (+5 more)
 
-### Community 13 - "check-browser.mjs"
-Cohesion: 0.06
-Nodes (61): assertFileOnDisk(), assertNoRecord(), AUTH_HEADERS, cancelFromRow(), CdpError, CheckFailure, chromeArgs(), collectState() (+53 more)
+### Community 13 - "check-browser.test.js"
+Cohesion: 0.11
+Nodes (16): createRequestLog(), findChrome(), findOnPath(), formatReport(), isExecutable(), main(), nodeMajor(), PAGE_BRIDGE (+8 more)
 
 ### Community 14 - "package.json"
 Cohesion: 0.17
 Nodes (11): author, description, engines, node, files, license, main, name (+3 more)
 
 ### Community 15 - "fake-fetch.js"
-Cohesion: 0.33
-Nodes (9): concat(), createFakeServer(), createScriptedFetch(), cut(), encoder, hang(), RFC-9110, record() (+1 more)
+Cohesion: 0.26
+Nodes (11): partial(), concat(), createFakeServer(), createScriptedFetch(), cut(), encoder, hang(), RFC-9110 (+3 more)
 
 ### Community 16 - "scripts"
 Cohesion: 0.20
@@ -153,8 +156,8 @@ Cohesion: 0.33
 Nodes (5): description, name, private, type, version
 
 ### Community 20 - "pageBridge"
-Cohesion: 0.16
-Nodes (21): pageBridge(), collect(), createHash(), compress(), digest(), push(), fileHandle(), fileSize() (+13 more)
+Cohesion: 0.12
+Nodes (27): pageBridge(), collect(), createHash(), compress(), digest(), push(), damageParts(), fileHandle() (+19 more)
 
 ### Community 21 - "exports"
 Cohesion: 0.67
@@ -169,48 +172,56 @@ Cohesion: 0.67
 Nodes (3): repository, type, url
 
 ### Community 24 - "createFakeClock"
-Cohesion: 0.31
-Nodes (7): createFakeClock(), advance(), nextDue(), schedule(), setTimer(), sleep(), flush()
+Cohesion: 0.23
+Nodes (10): optionsFor(), serve(), setup(), createFakeClock(), advance(), nextDue(), schedule(), setTimer() (+2 more)
 
-### Community 25 - "createFakeFile"
-Cohesion: 0.13
-Nodes (10): addAccess(), createControl(), createFakeDirectory(), add(), createFakeFile(), toBytes(), existingFile(), piece() (+2 more)
+### Community 25 - "merge.test.js"
+Cohesion: 0.16
+Nodes (7): createFakeFile(), CHUNK_FIELDS, createMemoryStore(), existingFile(), piece(), setup(), WRITE_SEQUENCE
 
-### Community 26 - "direct-chunked.test.js"
-Cohesion: 0.17
-Nodes (7): createHarness(), closed(), setup(), CHUNK_FIELDS, createMemoryStore(), createIntegration(), fullEnv()
-
-### Community 27 - "worker-entry.test.js"
-Cohesion: 0.12
-Nodes (13): install(), createFakeLocks(), boot(), bootWithCore(), command(), createFakeTarget(), HANGING_FETCH(), LISTENED (+5 more)
+### Community 27 - "guard"
+Cohesion: 0.26
+Nodes (15): cancelFromRow(), eventsOf(), failOnWorkerError(), guard(), overwriteFromRow(), pauseFromRow(), resumeFromRow(), startDownload() (+7 more)
 
 ### Community 28 - "createHarness"
-Cohesion: 0.22
-Nodes (9): track(), createFakePickers(), createFakeWorkerPool(), chunked(), createHarness(), directoryTask(), newDirectory(), saveFileTask() (+1 more)
+Cohesion: 0.25
+Nodes (8): track(), createFakePickers(), chunked(), createHarness(), directoryTask(), newDirectory(), saveFileTask(), timeOut()
 
 ### Community 29 - "expect.js"
 Cohesion: 0.32
 Nodes (7): catchDownloadError(), drive(), driveToError(), driveToValue(), expectDownloadError(), probeResponse(), cancelWhileCleanupFails()
 
+### Community 30 - "launchBrowser"
+Cohesion: 0.16
+Nodes (10): CdpError, chromeArgs(), connectCdp(), createTab(), describeException(), fetchJson(), groupAlive(), launchBrowser() (+2 more)
+
+### Community 31 - "fake-fs.js"
+Cohesion: 0.18
+Nodes (7): closed(), setup(), addAccess(), createControl(), createFakeDirectory(), add(), toBytes()
+
+### Community 32 - "expect"
+Cohesion: 0.21
+Nodes (11): assertFileOnDisk(), assertNoRecord(), CheckFailure, demoFile(), expect(), expectEqual(), expectNoPartsDirectory(), expectWriting() (+3 more)
+
 ## Knowledge Gaps
 - **3 isolated node(s):** `RFC-9110`, `RFC-9110`, `RFC-9110`
-  These have ≤1 connection - possible missing edges. (Counts symbols only; 224 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **1 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+  These have ≤1 connection - possible missing edges. (Counts symbols only; 232 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **2 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `DownloadError` connect `DownloadError` to `example-server.test.js`, `storage.test.js`, `manager.test.js`, `core.js`, `core.js`, `core.test.js`, `chunk.js`, `check-browser.mjs`, `direct-chunked.test.js`, `worker-entry.test.js`, `expect.js`?**
-  _High betweenness centrality (0.152) - this node is a cross-community bridge._
+- **Why does `DownloadError` connect `DownloadError` to `example-server.test.js`, `storage.test.js`, `manager.test.js`, `core.js`, `createCore`, `core.test.js`, `ref_node_assert`, `check-browser.test.js`, `merge.test.js`, `expect.js`?**
+  _High betweenness centrality (0.130) - this node is a cross-community bridge._
 - **Are the 8 inferred relationships involving `createDownloadManager()` (e.g. with `cancel()` and `destroy()`) actually correct?**
   _`createDownloadManager()` has 8 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `RFC-9110`, `RFC-9110`, `RFC-9110` to the rest of the system?**
   _3 weakly-connected nodes found - possible missing edges._
 - **Should `DownloadError` be split into smaller, more focused modules?**
-  _Cohesion score 0.07618187292984041 - nodes in this community are weakly interconnected._
-- **Why does `fake-indexeddb` connect `devDependencies` to `storage.test.js`, `package.json`, `worker-entry.test.js`?**
+  _Cohesion score 0.07592592592592592 - nodes in this community are weakly interconnected._
+- **Why does `fake-indexeddb` connect `devDependencies` to `storage.test.js`, `package.json`?**
   _High betweenness centrality (0.093) - this node is a cross-community bridge._
-- **Are the 6 inferred relationships involving `createFakeClock()` (e.g. with `advance()` and `clearTimer()`) actually correct?**
-  _`createFakeClock()` has 6 INFERRED edges - model-reasoned connections that need verification._
+- **Are the 18 inferred relationships involving `pageBridge()` (e.g. with `armPauseWhenFull()` and `damageParts()`) actually correct?**
+  _`pageBridge()` has 18 INFERRED edges - model-reasoned connections that need verification._
 - **Should `example-server.test.js` be split into smaller, more focused modules?**
-  _Cohesion score 0.051685393258426963 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.05329153605015674 - nodes in this community are weakly interconnected._

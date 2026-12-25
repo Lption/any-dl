@@ -13,8 +13,8 @@
  * 的句柄：OPFS 根目录充当用户选的目录。
  *
  * 文件分六段：1 找浏览器；2 参数与报告；3 演示服务器与请求记录；4 启动与连接；5 页面桥；6 场景表（连同运行器与命令行
- * 入口）。第 1、2、3 段和场景表是不碰浏览器、也不起进程的数据或纯函数，`tests/check-browser.test.js` 直接驱动；只有作为
- * 主模块运行时才执行命令行入口。
+ * 入口）。第 1、2、3 段和场景表是不碰浏览器、也不起进程的数据或纯函数，页面桥在假的 OPFS 上也能直接调，
+ * `tests/check-browser.test.js` 据此驱动；只有作为主模块运行时才执行命令行入口。
  */
 
 import { spawn } from 'node:child_process'
@@ -26,6 +26,8 @@ import { delimiter, isAbsolute, join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { DEMO_FILES } from '../examples/vanilla/demo-content.mjs'
+import { pageDefaults } from '../examples/vanilla/main.js'
+import { CONSTANTS } from '../src/defaults.js'
 import { createDemoServer } from '../examples/vanilla/server.mjs'
 
 const MiB = 1024 * 1024
@@ -140,7 +142,7 @@ export function findChrome({
 
 /* ---------------------------------- 2 参数与报告 ---------------------------------- */
 
-/** `--quick` 跳过的场景：只有 BH-2（三遍 1200 MiB）。它不在场景表里时什么都不跳 */
+/** `--quick` 跳过的场景：只有 BH-2（1200 MiB，要下两三遍，最慢）。它不在场景表里时什么都不跳 */
 const QUICK_SKIP = new Set(['BH-2'])
 
 /**
@@ -682,6 +684,8 @@ const STDERR_LINES = 30
  * @property {(fileName: string) => Promise<void>} clickDownload 点文件列表里这一项的「下载」
  * @property {(fileName: string, kind: 'pause' | 'resume' | 'cancel' | 'overwrite') => Promise<void>} clickRowButton 点任务行上的一个按钮；按钮没显示时 reject
  * @property {(fileName: string) => Promise<string | null>} rowStatus 任务行状态那一格的文字；没有这一行时 `null`
+ * @property {(fileName: string) => Promise<string>} rowNote 任务行附注的文字；没有这一行或没有附注时是空串
+ * @property {() => Promise<string>} dialogConsequence 确认框打开时说后果的那半句
  * @property {(id: string, checked: boolean) => Promise<void>} setCheckbox 勾选框设成要的状态（经点击，和真人操作一样）
  * @property {(path: string) => Promise<void>} screenshot 整页截图，存成 PNG
  * @property {() => string[]} takeErrors 取走到目前为止的页面异常
@@ -814,6 +818,16 @@ function createTab(cdp, sessionId, targetId) {
     setCheckbox(id, checked) {
       return this.evaluate(
         `(() => { const box = document.getElementById(${JSON.stringify(id)}); if (!box) throw new Error('no #' + ${JSON.stringify(id)}); if (box.checked !== ${checked}) box.click(); if (box.checked !== ${checked}) throw new Error('#' + ${JSON.stringify(id)} + ' did not toggle') })()`,
+      )
+    },
+    rowNote(fileName) {
+      return this.evaluate(
+        `(() => { const row = [...document.querySelectorAll('#tasks li.task')].find((li) => li.querySelector('.name')?.textContent === ${JSON.stringify(fileName)}); const note = row && row.querySelector('.note'); return !note || note.hidden ? '' : note.textContent })()`,
+      )
+    },
+    dialogConsequence() {
+      return this.evaluate(
+        `(() => { const dialog = document.getElementById('cancel-dialog'); if (!dialog || !dialog.open) throw new Error('the cancel dialog is not open'); return document.getElementById('cancel-consequence').textContent })()`,
       )
     },
     async screenshot(path) {
@@ -1077,11 +1091,14 @@ export async function launchBrowser(chromePath, { noSandbox = false } = {}) {
  *
  * 它替换两个选择器（目录选择器交出 OPFS 根目录，充当用户选的目录；另存为在根目录里建出或取回同名文件），并在
  * `window.__check` 上装检查用的辅助函数：流式计算 sha-256、数 IndexedDB 两个表里的记录、列 OPFS 目录、清场、
- * 事件收集器（manager 一出现就订阅它的七个事件，脚本经 `Runtime.evaluate` 轮询，不睡固定时间）。
+ * 事件收集器（manager 一出现就订阅它的七个事件，脚本经 `Runtime.evaluate` 轮询，不睡固定时间），以及分块直写的场景
+ * 要用的几个：找分块目录、列分块文件、BH-10 改动分块文件、BH-20 在分块目录里种一个删不掉的子目录并收尾、目录采样器
+ * （只记录不断言的数字）、BH-19 的代点暂停（收集器一看到 `loaded === fileSize` 的 `progress` 就调 `manager.pause()`）。
  *
  * 这是一个自成一体的函数：除了参数不用模块里的任何东西，源码原样进页面（`PAGE_BRIDGE`）；所以它在这里被类型检查和
- * lint。页面的全局对象是它的参数 `view`，缺省是当前的全局对象（在页面里就是 `window`）；测试传一个假对象直接调它。
- * 导出只为测试，命令行入口不调它。
+ * lint。页面的全局对象是它的参数 `view`，缺省是当前的全局对象（在页面里就是 `window`）；另一个参数 `defaultsUrl` 是
+ * 页面模块 `/src/defaults.js` 的地址，缺省就是那个根相对的地址（页面里的写法）。测试传一个假对象和仓库里那个文件的
+ * `file:` 地址直接调它，读常量、动 OPFS 的那些辅助函数就都能在 Node 里测。导出只为测试，命令行入口不调它。
  * 两个规矩：
  * - 清场只清表、不删库。Worker 入口只在自举时打开一次连接，每个连接都挂着 `onversionchange` 主动断开；
  *   删库会把当前 Worker 的连接关掉且不会重开，之后它的所有存储操作都以 `ERR_STORAGE` 失败，直到页面刷新——
@@ -1097,7 +1114,10 @@ export async function launchBrowser(chromePath, { noSandbox = false } = {}) {
  *   entries(): AsyncIterableIterator<[string, FileSystemHandle]>,
  * }} IterableDirectoryHandle 目录句柄；`entries()` lib.dom 没有声明，在这里补上
  */
-export function pageBridge(view = /** @type {PageGlobal} */ (globalThis)) {
+export function pageBridge(
+  view = /** @type {PageGlobal} */ (globalThis),
+  defaultsUrl = '/src/defaults.js',
+) {
   /** OPFS 根目录，充当用户选的目录 */
   const rootDirectory = async () =>
     /** @type {IterableDirectoryHandle} */ (
@@ -1120,8 +1140,8 @@ export function pageBridge(view = /** @type {PageGlobal} */ (globalThis)) {
 
   /* ---------------- 库名与常量 ---------------- */
 
-  /** 页面模块的地址：演示服务器把包的 `src/` 挂在 `/src/` 下 */
-  const moduleUrl = ['/src/', 'defaults.js'].join('')
+  /** 页面模块的地址：演示服务器把包的 `src/` 挂在 `/src/` 下；测试传进来的是仓库里那个文件的 `file:` 地址 */
+  const moduleUrl = defaultsUrl
   /** @type {Promise<any> | null} */
   let constantsPromise = null
   const constants = () => {
@@ -1324,19 +1344,52 @@ export function pageBridge(view = /** @type {PageGlobal} */ (globalThis)) {
   }
 
   /**
-   * 分块目录：根目录里名字以 `CONSTANTS.PARTS_DIR_SUFFIX` 结尾的目录。常量还没有（库里没有分块直写）时找不到。
+   * 分块目录：根目录里名字以 `CONSTANTS.PARTS_DIR_SUFFIX` 结尾的目录里排在最前的那个；一个也没有时 `null`。
    *
    * @returns {Promise<{ name: string } | null>}
    */
   async function findPartsDirectory() {
-    const suffix = (await constants()).PARTS_DIR_SUFFIX
-    if (typeof suffix !== 'string') return null
+    const names = await partsDirectoryNames()
+    return names.length === 0 ? null : { name: names[0] }
+  }
+
+  /**
+   * 根目录里全部分块目录的名字，升序（几个任务并行时各有一个）。
+   *
+   * @returns {Promise<string[]>}
+   */
+  async function partsDirectoryNames() {
+    const suffix = /** @type {string} */ ((await constants()).PARTS_DIR_SUFFIX)
+    /** @type {string[]} */
+    const names = []
     for await (const [name, handle] of (await rootDirectory()).entries()) {
-      if (handle.kind === 'directory' && name.endsWith(suffix)) {
-        return { name }
+      if (handle.kind === 'directory' && name.endsWith(suffix)) names.push(name)
+    }
+    return names.sort()
+  }
+
+  /**
+   * 一个分块目录里的文件：名字与大小。子目录不列。
+   *
+   * @param {string} partsName
+   * @returns {Promise<{ name: string, size: number }[]>}
+   */
+  async function partsFiles(partsName) {
+    const directory = /** @type {IterableDirectoryHandle} */ (
+      await (await rootDirectory()).getDirectoryHandle(partsName)
+    )
+    /** @type {{ name: string, size: number }[]} */
+    const files = []
+    for await (const [name, handle] of directory.entries()) {
+      if (handle.kind === 'file') {
+        files.push({
+          name,
+          size: (await /** @type {FileSystemFileHandle} */ (handle).getFile())
+            .size,
+        })
       }
     }
-    return null
+    return files.sort((a, b) => (a.name < b.name ? -1 : 1))
   }
 
   /** BH-20 种下的子目录的名字与里面文件的名字 */
@@ -1380,16 +1433,202 @@ export function pageBridge(view = /** @type {PageGlobal} */ (globalThis)) {
   }
 
   /**
-   * 清场：OPFS 根目录下的条目逐个删掉，IndexedDB 只清表，事件收集器清空。返回删掉的条目数。
+   * BH-20 收尾：把根目录里的分块目录连同里面种下的子目录一起删掉（库自己删不掉它：只删文件、不递归），
+   * 不让检查留下没人认得的目录。
+   *
+   * @returns {Promise<string[]>} 根目录里还剩的分块目录
    */
-  async function reset() {
+  async function removePartsDirectory() {
+    for (const name of await partsDirectoryNames()) await removeEntry(name)
+    return partsDirectoryNames()
+  }
+
+  /**
+   * BH-10：像另一个程序那样改动分块目录里的分块文件。`remove` 里的删掉；`truncate` 是「文件名 → 保留的比例」，
+   * 把文件重写成只剩开头的那一段。下载暂停着的时候调用，分块文件都没有流开着。
+   *
+   * @param {{ remove?: string[], truncate?: Record<string, number> }} plan
+   * @returns {Promise<{ removed: string[], truncated: { name: string, before: number, after: number }[] }>}
+   */
+  async function damageParts(plan) {
+    const parts = await findPartsDirectory()
+    if (parts === null) throw new Error('no parts directory in the OPFS root')
+    const directory = await (
+      await rootDirectory()
+    ).getDirectoryHandle(parts.name)
+    /** @type {string[]} */
+    const removed = []
+    for (const name of plan.remove ?? []) {
+      await directory.removeEntry(name)
+      removed.push(name)
+    }
+    /** @type {{ name: string, before: number, after: number }[]} */
+    const truncated = []
+    for (const [name, keep] of Object.entries(plan.truncate ?? {})) {
+      const file = await directory.getFileHandle(name)
+      const before = (await file.getFile()).size
+      const after = Math.floor(before * keep)
+      const head = new Uint8Array(
+        await (await file.getFile()).slice(0, after).arrayBuffer(),
+      )
+      // 不带 keepExistingData：关闭之后文件只剩写进去的这一段
+      const writable = await file.createWritable()
+      await writable.write(head)
+      await writable.close()
+      truncated.push({ name, before, after })
+    }
+    return { removed, truncated }
+  }
+
+  /* ---------------- 目录采样器（只记录不断言的数字） ---------------- */
+
+  /** 交换文件的名字里有这一段 */
+  const CRSWAP = '.crswap'
+
+  /** @type {{ timer: number, state: SamplerResult } | null} */
+  let sampler = null
+
+  /**
+   * 开始采样：每 `intervalMs` 毫秒把根目录和各分块目录里的文件列一遍。只读，不往任何目录里写。
+   * 上一次还没列完时跳过这一次。
+   *
+   * @param {number} intervalMs
+   * @returns {number} 采样间隔
+   */
+  function startSampler(intervalMs) {
+    stopSampler()
+    /** @type {SamplerResult} */
+    const state = {
+      samples: 0,
+      peakBytes: 0,
+      maxCrswapBytes: 0,
+      partFiles: [],
+      maxPartFiles: 0,
+      partsDirectories: [],
+      errors: 0,
+    }
+    const seen = { partFiles: new Set(), partsDirectories: new Set() }
+    let busy = false
+    const tick = async () => {
+      if (busy) return
+      busy = true
+      try {
+        const suffix = /** @type {string} */ (
+          (await constants()).PARTS_DIR_SUFFIX
+        )
+        const root = await rootDirectory()
+        let bytes = 0
+        let partCount = 0
+        for await (const [name, handle] of root.entries()) {
+          if (handle.kind === 'file') {
+            const size = await sizeOf(
+              /** @type {FileSystemFileHandle} */ (handle),
+              state,
+            )
+            bytes += size
+            if (name.includes(CRSWAP)) {
+              state.maxCrswapBytes = Math.max(state.maxCrswapBytes, size)
+            }
+            continue
+          }
+          if (!name.endsWith(suffix)) continue
+          seen.partsDirectories.add(name)
+          const inside = /** @type {IterableDirectoryHandle} */ (
+            await root.getDirectoryHandle(name)
+          )
+          for await (const [partName, partHandle] of inside.entries()) {
+            if (partHandle.kind !== 'file') continue
+            const size = await sizeOf(
+              /** @type {FileSystemFileHandle} */ (partHandle),
+              state,
+            )
+            bytes += size
+            if (partName.includes(CRSWAP)) {
+              state.maxCrswapBytes = Math.max(state.maxCrswapBytes, size)
+            } else {
+              seen.partFiles.add(partName)
+              partCount += 1
+            }
+          }
+        }
+        state.samples += 1
+        state.peakBytes = Math.max(state.peakBytes, bytes)
+        state.maxPartFiles = Math.max(state.maxPartFiles, partCount)
+        state.partFiles = [...seen.partFiles].sort()
+        state.partsDirectories = [...seen.partsDirectories].sort()
+      } catch {
+        // 例：下载结束、分块目录刚被删掉时列到了一半。记一次，这一趟作废
+        state.errors += 1
+      } finally {
+        busy = false
+      }
+    }
+    const timer = view.setInterval(() => {
+      void tick()
+    }, intervalMs)
+    sampler = { timer, state }
+    return intervalMs
+  }
+
+  /**
+   * 一个文件的大小；读不了（例如交换文件正被流占着）在这份采样结果里记一次读不到，按 0 计。
+   * 记到传进来的那份结果上而不是采样器当前的那份：停掉之后马上又起一个时，上一趟还没完的采样不会记到新的那份上。
+   *
+   * @param {FileSystemFileHandle} handle
+   * @param {SamplerResult} result
+   * @returns {Promise<number>}
+   */
+  async function sizeOf(handle, result) {
+    try {
+      return (await handle.getFile()).size
+    } catch {
+      result.errors += 1
+      return 0
+    }
+  }
+
+  /**
+   * 停止采样，交出累计的结果；没有采样器在跑时给一份全零的。
+   *
+   * @returns {SamplerResult}
+   */
+  function stopSampler() {
+    if (sampler === null) {
+      return {
+        samples: 0,
+        peakBytes: 0,
+        maxCrswapBytes: 0,
+        partFiles: [],
+        maxPartFiles: 0,
+        partsDirectories: [],
+        errors: 0,
+      }
+    }
+    const { timer, state } = sampler
+    view.clearInterval(timer)
+    sampler = null
+    return { ...state, partFiles: [...state.partFiles] }
+  }
+
+  /**
+   * 清场：OPFS 根目录下的条目逐个删掉（`keep` 里的留下），IndexedDB 只清表，事件收集器清空，采样器与代点的暂停撤掉。
+   * 返回删掉的条目数。
+   *
+   * @param {string[]} [keep]
+   * @returns {Promise<number>}
+   */
+  async function reset(keep = []) {
     const root = await rootDirectory()
     /** @type {string[]} */
     const names = []
-    for await (const [name] of root.entries()) names.push(name)
+    for await (const [name] of root.entries()) {
+      if (!keep.includes(name)) names.push(name)
+    }
     for (const name of names) await removeEntry(name)
     await idbClear()
     events.length = 0
+    pauseWhenFull = null
+    stopSampler()
     return names.length
   }
 
@@ -1552,6 +1791,24 @@ export function pageBridge(view = /** @type {PageGlobal} */ (globalThis)) {
   const events = []
   /** @type {any} */
   let manager = null
+  /**
+   * BH-19：这个任务一出 `loaded === fileSize` 的 `progress`（拼接刚起步）就替用户点暂停；只触发一次。
+   * `null` 表示没有登记。
+   * @type {string | null}
+   */
+  let pauseWhenFull = null
+
+  /**
+   * 登记代点的暂停。
+   *
+   * @param {string} id
+   * @returns {boolean} 登记之前有没有别的登记（有就是脚本自己的问题）
+   */
+  function armPauseWhenFull(id) {
+    const already = pauseWhenFull !== null
+    pauseWhenFull = id
+    return already
+  }
 
   /**
    * 载荷变成能按值传回的普通数据：错误对象只留几个字段。
@@ -1590,6 +1847,19 @@ export function pageBridge(view = /** @type {PageGlobal} */ (globalThis)) {
       for (const type of EVENT_TYPES) {
         next.on(type, (/** @type {unknown} */ payload) => {
           events.push({ type, at: performance.now(), payload: plain(payload) })
+          const task = /** @type {any} */ (payload)?.task
+          if (
+            type === 'progress' &&
+            pauseWhenFull !== null &&
+            /** @type {any} */ (payload)?.id === pauseWhenFull &&
+            task != null &&
+            task.loaded === task.fileSize
+          ) {
+            const id = pauseWhenFull
+            pauseWhenFull = null
+            // 不等它：`paused` 照常由收集器收到，脚本在等那个事件
+            Promise.resolve(manager.pause(id)).catch(() => {})
+          }
         })
       }
     },
@@ -1619,9 +1889,15 @@ export function pageBridge(view = /** @type {PageGlobal} */ (globalThis)) {
     idbCounts,
     idbChunkRanges,
     idbClear,
-    findPartsDirectory,
+    partsDirectoryNames,
+    partsFiles,
     seedPartsSubdir,
     removePartsSubdir,
+    removePartsDirectory,
+    damageParts,
+    startSampler,
+    stopSampler,
+    armPauseWhenFull,
     reset,
   }
 }
@@ -1631,6 +1907,19 @@ export function pageBridge(view = /** @type {PageGlobal} */ (globalThis)) {
  * `tests/check-browser.test.js` 据此断言里面没有 `deleteDatabase(`。
  */
 export const PAGE_BRIDGE = `(() => { 'use strict'; return (${pageBridge})() })()`
+
+/**
+ * 采样器的累计结果，`stopSampler()` 交出去的就是它的普通数据副本。
+ *
+ * @typedef {object} SamplerResult
+ * @property {number} samples 采样次数
+ * @property {number} peakBytes 根目录与各分块目录里文件总大小的峰值
+ * @property {number} maxCrswapBytes 见到的最大的交换文件
+ * @property {string[]} partFiles 见过的分块文件（去重、升序）
+ * @property {number} maxPartFiles 同一时刻分块文件数的最大值
+ * @property {string[]} partsDirectories 见过的分块目录（去重、升序）
+ * @property {number} errors 读不到的条目数（交换文件被流占着时可能读不了）
+ */
 
 /* ---------------------------------- 6 场景表 ---------------------------------- */
 
@@ -1656,8 +1945,15 @@ const MEDIUM = Object.freeze({
   chunk: 5 * MiB,
   batch: 5,
 })
-/** 中速场景停下来的时候：已落库的字节到了这么多 */
+/** 中速场景停下来的时候：已保存的字节到了这么多 */
 const STOP_AT = 50 * MiB
+/**
+ * 1200 MiB 的演示文件：BH-2 不限速下载它，留下的那一个文件 BH-19 接着用。中间各场景清场时都留着它
+ * （`--quick` 下没有 BH-2，由 BH-19 自己先下载一遍）。
+ */
+const BIG = Object.freeze({ file: 'demo-1200MiB.bin', size: 1200 * MiB })
+/** 分块文件的名字：窗口按 `chunkSize` 切，第 k 个窗口写进 `part-<k>` */
+const partFile = (/** @type {number} */ k) => `part-${k}`
 /** 示例页发给演示服务器的请求头；服务器只看它有没有 */
 const AUTH_HEADERS = { Authorization: 'Bearer demo-token' }
 
@@ -1669,9 +1965,13 @@ const WAIT = Object.freeze({
   loaded: 120 * 1000,
   /** 等结局 */
   end: 120 * 1000,
+  /** 等一个 1200 MiB 的下载结束 */
+  big: 5 * 60 * 1000,
 })
-/** 一个场景的全部时间上限；超过了就放弃，之后的步骤不再碰页面 */
+/** 一个场景全部步骤的时间上限；超过了就放弃，之后的步骤不再碰页面。要下 1200 MiB 的场景（BH-2、BH-19）用自己的 */
 const SCENARIO_TIMEOUT_MS = 5 * 60 * 1000
+/** BH-2（两三遍 1200 MiB）、BH-19（一遍再加拼接）的时间上限 */
+const BIG_SCENARIO_TIMEOUT_MS = 12 * 60 * 1000
 
 /** 四个结局事件 */
 const ENDING_TYPES = new Set(['completed', 'paused', 'cancelled', 'error'])
@@ -1683,6 +1983,7 @@ const ENDING_TYPES = new Set(['completed', 'paused', 'cancelled', 'error'])
  * @property {string} id
  * @property {string} title
  * @property {(h: Harness) => Promise<void>} run 断言不成立时抛 `CheckFailure`
+ * @property {number} [timeoutMs] 这个场景自己的时间上限；没给时是 `SCENARIO_TIMEOUT_MS`
  */
 
 /**
@@ -1698,8 +1999,8 @@ const ENDING_TYPES = new Set(['completed', 'paused', 'cancelled', 'error'])
  * @property {(fileName: string, search?: string) => string} downloadUrl 一个演示文件的下载地址
  * @property {(name: string, ...args: unknown[]) => Promise<any>} bridge 调页面桥 `window.__check` 上的函数
  * @property {() => Promise<number>} eventsLength 页面里的事件收集器现在有几个事件
- * @property {(search?: string) => Promise<void>} begin 场景的第一步：打开带参数的示例页、清场（OPFS 根目录的两个选择器落下的条目与
- *   IndexedDB 的两个表）、刷新、等页面可用
+ * @property {(search?: string, options?: { keep?: string[] }) => Promise<void>} begin 场景的第一步：打开带参数的示例页、清场（OPFS 根目录的两个选择器落下的条目
+ *   ——`keep` 里的留下，缺省留下 BH-19 要用的那个 1200 MiB 文件——与 IndexedDB 的两个表）、刷新、等页面可用
  * @property {(url: string) => Promise<Tab>} openTab 同一个浏览器配置里新开一个标签页（场景结束时关掉）
  * @property {() => Promise<void>} screenshot `--screenshot` 给了就截一张整页图（整个检查只截一次）；没给时不做任何事
  * @property {(name: string, value: string | number) => void} measure 记一个只记录不断言的数字
@@ -1827,16 +2128,23 @@ function waitEnding(h, id, { after = 0, timeoutMs = WAIT.end } = {}) {
 }
 
 /**
- * 等一个任务的 `loaded` 到 `bytes`：到了给那一个进度事件；先出了结局（下载结束了、被暂停了）就给结局事件，
- * 由调用方断言。
+ * 等一个任务快照上的一个计数（`loaded` 或 `savedSize`）到 `bytes`：到了给那一个进度事件；先出了结局
+ * （下载结束了、被暂停了）就给结局事件，由调用方断言。只轮询事件收集器，不睡固定时间。
  *
  * @param {Harness} h
  * @param {string} id
+ * @param {'loaded' | 'savedSize'} field
  * @param {number} bytes
  * @param {{ after?: number, timeoutMs?: number }} [options]
  * @returns {Promise<PageEvent>}
  */
-function waitLoaded(h, id, bytes, { after = 0, timeoutMs = WAIT.loaded } = {}) {
+function waitTaskBytes(
+  h,
+  id,
+  field,
+  bytes,
+  { after = 0, timeoutMs = WAIT.loaded } = {},
+) {
   guard(h)
   return waitUntil(
     async () => {
@@ -1847,15 +2155,56 @@ function waitLoaded(h, id, bytes, { after = 0, timeoutMs = WAIT.loaded } = {}) {
         if (ENDING_TYPES.has(event.type)) return event
         if (
           (event.type === 'progress' || event.type === 'completed') &&
-          Number(event.payload.task?.loaded ?? 0) >= bytes
+          Number(event.payload.task?.[field] ?? 0) >= bytes
         ) {
           return event
         }
       }
       return false
     },
-    { timeoutMs, label: `the loaded size of ${id} to reach ${bytes}` },
+    { timeoutMs, label: `the ${field} of ${id} to reach ${bytes}` },
   )
+}
+
+/**
+ * 等一个任务的 `loaded` 到 `bytes`。
+ *
+ * @param {Harness} h
+ * @param {string} id
+ * @param {number} bytes
+ * @param {{ after?: number, timeoutMs?: number }} [options]
+ * @returns {Promise<PageEvent>}
+ */
+function waitLoaded(h, id, bytes, options = {}) {
+  return waitTaskBytes(h, id, 'loaded', bytes, options)
+}
+
+/**
+ * 等一个任务的 `savedSize` 到 `bytes`（已经提交、刷新或崩溃之后不会丢的字节）。
+ *
+ * @param {Harness} h
+ * @param {string} id
+ * @param {number} bytes
+ * @param {{ after?: number, timeoutMs?: number }} [options]
+ * @returns {Promise<PageEvent>}
+ */
+function waitSaved(h, id, bytes, options = {}) {
+  return waitTaskBytes(h, id, 'savedSize', bytes, options)
+}
+
+/**
+ * 某个任务从 `after` 起收到的全部事件，按到达顺序。
+ *
+ * @param {Harness} h
+ * @param {string} id
+ * @param {number} [after]
+ * @returns {Promise<PageEvent[]>}
+ */
+async function eventsOf(h, id, after = 0) {
+  guard(h)
+  const events = /** @type {PageEvent[]} */ (await h.bridge('since', after))
+  failOnWorkerError(events)
+  return events.filter((event) => event.payload?.id === id)
 }
 
 /**
@@ -1869,6 +2218,35 @@ async function startDownload(h, fileName) {
   guard(h)
   const after = await h.eventsLength()
   await h.page.clickDownload(fileName)
+  const event = await waitForEvent(h, fileName, 'started', {
+    after,
+    timeoutMs: WAIT.start,
+  })
+  return event.payload
+}
+
+/**
+ * 任务行上点「覆盖并重试」（上次启动撞上了同名文件时才有的按钮），等这个任务重新 `started`。
+ *
+ * @param {Harness} h
+ * @param {string} fileName
+ * @returns {Promise<Record<string, any>>} `started` 的载荷
+ */
+async function overwriteFromRow(h, fileName) {
+  guard(h)
+  const after = await h.eventsLength()
+  // 撞上同名文件那一行回到「未开始」，按钮这时才换过来
+  await waitUntil(
+    () =>
+      h.page.evaluate(
+        `(() => { const row = [...document.querySelectorAll('#tasks li.task')].find((li) => li.querySelector('.name')?.textContent === ${JSON.stringify(fileName)}); const button = row && row.querySelector('button.overwrite'); return Boolean(button && !button.hidden && !button.disabled) })()`,
+      ),
+    {
+      timeoutMs: WAIT.start,
+      label: `the overwrite button on the row of ${fileName}`,
+    },
+  )
+  await h.page.clickRowButton(fileName, 'overwrite')
   const event = await waitForEvent(h, fileName, 'started', {
     after,
     timeoutMs: WAIT.start,
@@ -1907,13 +2285,15 @@ async function resumeFromRow(h, fileName) {
 }
 
 /**
- * 任务行上点「取消」，在确认框里点「删除文件并取消」，等 `cancelled`，返回它的载荷 `{ id, fileRemoved }`。
+ * 任务行上点「取消」，在确认框里点「删除文件并取消」，等 `cancelled`，返回它的载荷 `{ id, fileRemoved, partsRemoved? }`。
+ * 确认框打开之后、确认之前先调一次 `beforeConfirm`（读它的文案用）。
  *
  * @param {Harness} h
  * @param {string} fileName
+ * @param {{ beforeConfirm?: () => Promise<void> }} [options]
  * @returns {Promise<Record<string, any>>}
  */
-async function cancelFromRow(h, fileName) {
+async function cancelFromRow(h, fileName, { beforeConfirm } = {}) {
   guard(h)
   const after = await h.eventsLength()
   await h.page.clickRowButton(fileName, 'cancel')
@@ -1924,6 +2304,7 @@ async function cancelFromRow(h, fileName) {
       ),
     { timeoutMs: WAIT.start, label: 'the cancel dialog to open' },
   )
+  await beforeConfirm?.()
   await h.page.click('#cancel-dialog button[value="confirm"]')
   const event = await waitForEvent(h, fileName, 'cancelled', { after })
   return event.payload
@@ -2040,79 +2421,298 @@ function expectNoRerequest(h, requests, ranges) {
 }
 
 /**
- * 拿到 `loaded` 到了 `STOP_AT` 的那个进度事件；先出了结局就当场失败。
+ * 拿到 `savedSize` 到了 `STOP_AT` 的那个进度事件；先出了结局就当场失败。
  *
  * @param {Harness} h
  * @param {string} id
  * @returns {Promise<PageEvent>}
  */
 async function reachStopAt(h, id) {
-  const event = await waitLoaded(h, id, STOP_AT)
+  const event = await waitSaved(h, id, STOP_AT)
   expect(
     event.type === 'progress',
-    `${id} ${event.type === 'completed' ? 'finished' : `ended with ${event.type}`} before it could be stopped at ${STOP_AT} bytes`,
+    `${id} ${event.type === 'completed' ? 'finished' : `ended with ${event.type}`} before it could be stopped at ${STOP_AT} saved bytes`,
   )
   return event
 }
 
 /**
- * 场景表。BH-3、BH-4、BH-6 断言的是缓冲写盘的内部状态（`chunks` 表里的分片），所以勾上「用缓冲写盘」跑；
- * 其余按页面的默认——目录模式的任务是分块直写，另存为的任务在单文件直写的写入端到来之前按缓冲写盘
- * （T1 的断言只取 0.1.0 提供的字段，这一步不改断言；分块直写的断言由 T6 补）。
+ * 断言一个快照的写入方式与落盘机制。
+ *
+ * @param {unknown} task 事件里的 `task`
+ * @param {unknown} writeMode
+ * @param {unknown} directLayout
+ * @throws {CheckFailure}
+ */
+function expectWriting(task, writeMode, directLayout) {
+  expect(
+    task !== null && typeof task === 'object',
+    'the event carries no task snapshot',
+  )
+  const snapshot = /** @type {Record<string, any>} */ (task)
+  expectEqual(snapshot.writeMode, writeMode, 'task.writeMode')
+  expectEqual(snapshot.directLayout, directLayout, 'task.directLayout')
+}
+
+/**
+ * 断言 OPFS 根目录里没有分块目录。
+ *
+ * @param {Harness} h
+ * @param {string} label
+ */
+async function expectNoPartsDirectory(h, label) {
+  const names = /** @type {string[]} */ (await h.bridge('partsDirectoryNames'))
+  expect(
+    names.length === 0,
+    `${label}: parts directories left in the OPFS root: ${names.join(', ')}`,
+  )
+}
+
+/**
+ * 等任务行出现并显示指定的状态文字。
+ *
+ * @param {Harness} h
+ * @param {string} fileName
+ * @param {string} status
+ * @returns {Promise<string>}
+ */
+function waitRowStatus(h, fileName, status) {
+  return waitUntil(
+    async () => {
+      const seen = await h.page.rowStatus(fileName)
+      return seen === status ? seen : false
+    },
+    {
+      timeoutMs: WAIT.start,
+      label: `the task row of ${fileName} to be ${status}`,
+    },
+  )
+}
+
+/**
+ * 停掉页面里的目录采样器，交出累计的结果（只记录不断言的数字）。
+ *
+ * @param {Harness} h
+ * @returns {Promise<SamplerResult>}
+ */
+async function stopSampler(h) {
+  guard(h)
+  return /** @type {SamplerResult} */ (await h.bridge('stopSampler'))
+}
+
+/**
+ * 一个任务从头到尾的事件里量出来的时间（页面里的毫秒）。`downloadMs` 从 `started` 到 `loaded` 第一次满；
+ * `assembleMs` 从 `loaded` 满到 `completed`；`mergeMs` 是快照里 `mergedSize` 每一次变大所用的间隔——
+ * 缓冲写盘在批末合并，上一次快照就是这一批最后一片落库时的那一个，所以这个间隔近似合并本身的耗时。
+ *
+ * @param {PageEvent[]} events
+ * @param {number} size
+ * @returns {{ downloadMs: number, assembleMs: number, mergeMs: number[] }}
+ */
+function timings(events, size) {
+  const snapshots = events.filter(
+    (event) => event.type === 'progress' || event.type === 'completed',
+  )
+  const started = events.find((event) => event.type === 'started')
+  const full = snapshots.find(
+    (event) => Number(event.payload.task?.loaded ?? 0) >= size,
+  )
+  const completed = snapshots.find((event) => event.type === 'completed')
+  /** @type {number[]} */
+  const mergeMs = []
+  /** @type {PageEvent | null} */
+  let previous = null
+  for (const event of snapshots) {
+    if (
+      previous !== null &&
+      Number(event.payload.task?.mergedSize) >
+        Number(previous.payload.task?.mergedSize)
+    ) {
+      mergeMs.push(Math.round(event.at - previous.at))
+    }
+    previous = event
+  }
+  return {
+    downloadMs: started && full ? Math.round(full.at - started.at) : -1,
+    assembleMs: full && completed ? Math.round(completed.at - full.at) : -1,
+    mergeMs,
+  }
+}
+
+/**
+ * 续传之后服务器收到的范围，按起点排好序的 `[start, end]`。
+ *
+ * @param {RequestRecord[]} requests
+ * @returns {number[][]}
+ */
+function requestedRanges(requests) {
+  return requests
+    .map((request) => [request.start, request.end])
+    .sort((/** @type {number[]} */ a, /** @type {number[]} */ b) => a[0] - b[0])
+}
+
+/**
+ * 场景表，数组顺序即编号。
+ *
+ * 目录模式的任务按页面的默认走分块直写，断言 `task.writeMode === 'direct'`、`task.directLayout === 'chunked'`；
+ * BH-6 是同一套流程勾上「用缓冲写盘」的版本。另存为的任务在单文件直写的写入端到来之前（T10）按第一批的临时规则
+ * （T5）走缓冲写盘，所以 BH-7 第一遍、BH-14 另存为那一遍不断言写入方式，由 T10 补上 `'direct'` / `'single-file'`。
+ * BH-2 此时有前两遍（默认、勾「用缓冲写盘」），第三遍（勾「另存为」的单文件直写）与 BH-15 至 BH-18 由 T10 加。
  */
 export const SCENARIOS = /** @type {Scenario[]} */ (
   Object.freeze([
     {
-      id: 'BH-3',
+      id: 'BH-1',
+      title: '不勾任何选项，下载 10 MiB',
+      async run(h) {
+        const name = 'demo-10MiB.bin'
+        await h.begin()
+        const started = await startDownload(h, name)
+        expectWriting(started.task, 'direct', 'chunked')
+        const ending = await waitEnding(h, name)
+        expectEqual(ending.type, 'completed', 'the ending of the download')
+        await assertFileOnDisk(h, name)
+        const counts = await h.bridge('idbCounts')
+        expectEqual(counts.chunks, 0, 'rows in the chunks table')
+        await assertNoRecord(h, name)
+        await expectNoPartsDirectory(h, 'BH-1')
+      },
+    },
+    {
+      id: 'BH-2',
       title:
-        '缓冲写盘（勾「用缓冲写盘」）：中速 200 MiB，已落库到 50 MiB 时暂停，再继续',
+        '下载 1200 MiB，不限速，两种写法各跑一遍：默认（分块直写）、勾「用缓冲写盘」',
+      timeoutMs: BIG_SCENARIO_TIMEOUT_MS,
+      async run(h) {
+        const name = BIG.file
+        // 1200 MiB 按 50 MiB 一片是 24 个窗口，每个窗口一个分块文件
+        const partNames = Array.from(
+          { length: BIG.size / (50 * MiB) },
+          (_, k) => partFile(k),
+        ).sort()
+
+        // 第一遍：不勾任何选项，分块直写
+        await h.begin()
+        await h.bridge('startSampler', 100)
+        const directStarted = await startDownload(h, name)
+        expectWriting(directStarted.task, 'direct', 'chunked')
+        const directEnding = await waitEnding(h, name, {
+          timeoutMs: WAIT.big,
+        })
+        const direct = await stopSampler(h)
+        expectEqual(
+          directEnding.type,
+          'completed',
+          'the ending of the chunked direct download',
+        )
+        await assertFileOnDisk(h, name)
+        expect(
+          direct.partFiles.length === partNames.length,
+          `chunked direct writing created ${direct.partFiles.length} part files, expected ${partNames.length}`,
+        )
+        expect(
+          direct.partFiles.join(' ') === partNames.join(' '),
+          `the part files created: ${direct.partFiles.join(' ')}`,
+        )
+        const directTiming = timings(await eventsOf(h, name), BIG.size)
+        h.measure('direct.partFiles', direct.partFiles.length)
+        h.measure('direct.downloadMs', directTiming.downloadMs)
+        h.measure('direct.assembleMs', directTiming.assembleMs)
+        h.measure('direct.crswapMaxBytes', direct.maxCrswapBytes)
+        h.measure('direct.dirPeakBytes', direct.peakBytes)
+        h.measure('direct.samples', direct.samples)
+
+        // 第二遍：勾「用缓冲写盘」。上一遍留下的目标文件先删掉（同一个名字会撞上 ERR_FILE_EXISTS）
+        await h.bridge('removeEntry', name)
+        await h.bridge('resetEvents')
+        await h.page.setCheckbox('opt-buffered', true)
+        await h.bridge('startSampler', 100)
+        const bufferedStarted = await startDownload(h, name)
+        expectWriting(bufferedStarted.task, 'buffered', null)
+        const bufferedEnding = await waitEnding(h, name, {
+          timeoutMs: WAIT.big,
+        })
+        const buffered = await stopSampler(h)
+        expectEqual(
+          bufferedEnding.type,
+          'completed',
+          'the ending of the buffered download',
+        )
+        await assertFileOnDisk(h, name)
+        expect(
+          buffered.partsDirectories.length === 0,
+          'buffered writing created a parts directory',
+        )
+        const bufferedTiming = timings(await eventsOf(h, name), BIG.size)
+        h.measure('buffered.downloadMs', bufferedTiming.downloadMs)
+        h.measure('buffered.mergeMs', bufferedTiming.mergeMs.join('/'))
+        h.measure('buffered.crswapMaxBytes', buffered.maxCrswapBytes)
+        h.measure('buffered.dirPeakBytes', buffered.peakBytes)
+        h.measure('buffered.samples', buffered.samples)
+        // 目标文件留着：BH-19 要用
+      },
+    },
+    {
+      id: 'BH-3',
+      title: '中速 200 MiB，已保存到 50 MiB 时暂停，再继续',
       async run(h) {
         const name = MEDIUM.file
         await h.begin(MEDIUM.search)
-        await h.page.setCheckbox('opt-buffered', true)
-        await startDownload(h, name)
+        const started = await startDownload(h, name)
+        expectWriting(started.task, 'direct', 'chunked')
         const reached = await reachStopAt(h, name)
         await h.screenshot()
         const paused = await pauseFromRow(h, name)
         expectEqual(paused.reason, 'user', 'the reason of the pause')
-        // 缓冲写盘「已经完整收到的范围」就是 chunks 表里的分片
-        const persisted = await h.bridge('idbChunkRanges')
+        expectWriting(paused.task, 'direct', 'chunked')
+        expectEqual(
+          paused.task.savedSize,
+          paused.task.loaded,
+          'savedSize at the pause',
+        )
+        // 已经提交的窗口都在分块目录里有自己的分块文件
+        const committed = Math.floor(paused.task.mergedSize / MEDIUM.chunk)
+        const partsNames = /** @type {string[]} */ (
+          await h.bridge('partsDirectoryNames')
+        )
+        expectEqual(partsNames.length, 1, 'parts directories at the pause')
+        const files = /** @type {{ name: string, size: number }[]} */ (
+          await h.bridge('partsFiles', partsNames[0])
+        )
         expect(
-          persisted.length > 0,
-          'no chunk was in the chunks table when the download was paused',
+          files.length >= committed,
+          `only ${files.length} part files for ${committed} committed windows`,
         )
         const mark = h.requests.mark()
         const ending = await resumeFromRow(h, name)
         expectEqual(ending.type, 'completed', 'the ending after the resume')
         await assertFileOnDisk(h, name)
-        expectNoRerequest(h, h.requests.after(mark), persisted)
+        await assertNoRecord(h, name)
+        await expectNoPartsDirectory(h, 'BH-3')
+        // 已经提交的连续前缀不再要
+        expectNoRerequest(h, h.requests.after(mark), [
+          { id: name, start: 0, end: paused.task.mergedSize - 1 },
+        ])
         h.measure('loadedAtPause', reached.payload.task.loaded)
+        h.measure('savedSizeAtPause', paused.task.savedSize)
         h.measure('mergedSizeAtPause', paused.task.mergedSize)
-        h.measure('chunksAtPause', persisted.length)
+        h.measure('partFilesAtPause', files.length)
       },
     },
     {
       id: 'BH-4',
-      title:
-        '缓冲写盘（勾「用缓冲写盘」）：中速 200 MiB，已落库到 50 MiB 时刷新页面，再继续',
+      title: '中速 200 MiB，已保存到 50 MiB 时刷新页面，再继续',
       async run(h) {
         const name = MEDIUM.file
         await h.begin(MEDIUM.search)
-        await h.page.setCheckbox('opt-buffered', true)
-        await startDownload(h, name)
+        const started = await startDownload(h, name)
+        expectWriting(started.task, 'direct', 'chunked')
         const reached = await reachStopAt(h, name)
+        const mergedBefore = Number(reached.payload.task.mergedSize)
         await h.page.reload()
         await h.page.ready()
         // 页面可用（文件列表出来）时 `listTasks()` 未必已经把任务行恢复出来：等到这一行出现为止
-        const status = await waitUntil(() => h.page.rowStatus(name), {
-          timeoutMs: WAIT.start,
-          label: `the task row of ${name} to be restored`,
-        })
-        expectEqual(
-          status,
-          '已暂停',
-          'the status of the task row after the reload',
-        )
+        await waitRowStatus(h, name, '已暂停')
         // 只记录不断言：刷新后目录里有没有残留的 .crswap
         const entries = /** @type {{ name: string }[]} */ (
           await h.bridge('entryInfo')
@@ -2121,15 +2721,30 @@ export const SCENARIOS = /** @type {Scenario[]} */ (
           'crswapEntriesAfterReload',
           entries.filter((entry) => entry.name.includes('.crswap')).length,
         )
-        const persisted = await h.bridge('idbChunkRanges')
-        expect(persisted.length > 0, 'no chunk survived the reload')
+        // 分块目录与已经提交的窗口的分块文件原样留着
+        const partsNames = /** @type {string[]} */ (
+          await h.bridge('partsDirectoryNames')
+        )
+        expectEqual(partsNames.length, 1, 'parts directories after the reload')
+        const files = /** @type {{ name: string, size: number }[]} */ (
+          await h.bridge('partsFiles', partsNames[0])
+        )
+        expect(
+          files.length >= Math.floor(mergedBefore / MEDIUM.chunk),
+          `only ${files.length} part files survived the reload`,
+        )
         const mark = h.requests.mark()
         const ending = await resumeFromRow(h, name)
         expectEqual(ending.type, 'completed', 'the ending after the resume')
         await assertFileOnDisk(h, name)
-        expectNoRerequest(h, h.requests.after(mark), persisted)
+        await assertNoRecord(h, name)
+        await expectNoPartsDirectory(h, 'BH-4')
+        expectNoRerequest(h, h.requests.after(mark), [
+          { id: name, start: 0, end: mergedBefore - 1 },
+        ])
         h.measure('loadedBeforeReload', reached.payload.task.loaded)
-        h.measure('chunksAfterReload', persisted.length)
+        h.measure('savedSizeBeforeReload', reached.payload.task.savedSize)
+        h.measure('partFilesAfterReload', files.length)
       },
     },
     {
@@ -2138,15 +2753,18 @@ export const SCENARIOS = /** @type {Scenario[]} */ (
       async run(h) {
         const name = MEDIUM.file
         await h.begin(MEDIUM.search)
-        await startDownload(h, name)
+        const started = await startDownload(h, name)
+        expectWriting(started.task, 'direct', 'chunked')
         await waitLoaded(h, name, 1)
         const cancelled = await cancelFromRow(h, name)
         expectEqual(cancelled.fileRemoved, true, 'fileRemoved')
+        expectEqual(cancelled.partsRemoved, true, 'partsRemoved')
         expectEqual(
           await h.bridge('fileSize', name),
           -1,
           `the size of ${name} on disk`,
         )
+        await expectNoPartsDirectory(h, 'BH-5')
         await assertNoRecord(h, name)
         const counts = await h.bridge('idbCounts')
         expectEqual(counts.chunks, 0, 'rows in the chunks table')
@@ -2155,12 +2773,13 @@ export const SCENARIOS = /** @type {Scenario[]} */ (
     {
       id: 'BH-6',
       title:
-        '缓冲写盘（勾「用缓冲写盘」）：中速 200 MiB，下载期间 IndexedDB 的 chunks 表里有分片，下完 sha-256 一致',
+        '勾「用缓冲写盘」：中速 200 MiB，下载期间 IndexedDB 的 chunks 表里有分片，下完 sha-256 一致',
       async run(h) {
         const name = MEDIUM.file
         await h.begin(MEDIUM.search)
         await h.page.setCheckbox('opt-buffered', true)
-        await startDownload(h, name)
+        const started = await startDownload(h, name)
+        expectWriting(started.task, 'buffered', null)
         await waitLoaded(h, name, 1)
         // 下载期间读一次库：chunks 表里有分片，一片一条、每片 5 MiB。两次读之间至多又到一批
         const counts = await h.bridge('idbCounts')
@@ -2191,21 +2810,293 @@ export const SCENARIOS = /** @type {Scenario[]} */ (
           0,
           'bufferedSize at completion',
         )
+        // 缓冲写盘的 savedSize 恒等于 loaded
+        for (const event of await eventsOf(h, name)) {
+          const task = event.payload.task
+          if (task === undefined) continue
+          expect(
+            task.savedSize === task.loaded,
+            `${event.type} event: savedSize ${task.savedSize} != loaded ${task.loaded}`,
+          )
+        }
         await assertNoRecord(h, name)
+        await expectNoPartsDirectory(h, 'BH-6')
       },
     },
     {
       id: 'BH-7',
-      title: '缓冲写盘：勾「另存为」下载 10 MiB',
+      title: '勾「另存为」下载 10 MiB；再同时勾「用缓冲写盘」下载一遍',
       async run(h) {
         const name = 'demo-10MiB.bin'
         await h.begin()
         await h.page.setCheckbox('opt-save-as', true)
+        // 第一遍：只勾「另存为」。它此时按第一批的临时规则走缓冲写盘（T5），写入方式的断言
+        // （'direct' / 'single-file'）由 T10 补
         await startDownload(h, name)
+        const firstEnding = await waitEnding(h, name)
+        expectEqual(
+          firstEnding.type,
+          'completed',
+          'the ending of the save-as download',
+        )
+        await assertFileOnDisk(h, name)
+        await assertNoRecord(h, name)
+        await expectNoPartsDirectory(h, 'BH-7 (save-as)')
+        // 第二遍：再勾上「用缓冲写盘」。上一遍的文件删掉，同一个名字才不会撞上
+        await h.bridge('removeEntry', name)
+        await h.bridge('resetEvents')
+        await h.page.setCheckbox('opt-buffered', true)
+        const second = await startDownload(h, name)
+        expectWriting(second.task, 'buffered', null)
+        const secondEnding = await waitEnding(h, name)
+        expectEqual(
+          secondEnding.type,
+          'completed',
+          'the ending of the buffered save-as download',
+        )
+        await assertFileOnDisk(h, name)
+        await assertNoRecord(h, name)
+        await expectNoPartsDirectory(h, 'BH-7 (buffered save-as)')
+      },
+    },
+    {
+      id: 'BH-8',
+      title: '分块直写：maxRange=10485760，200 MiB，窗口按分片大小算',
+      async run(h) {
+        const name = MEDIUM.file
+        const MAX_RANGE = 10 * MiB
+        // 每个响应 20 MiB/s，截短之后的一个要传 0.5 秒：不限速时 10 MiB 在本机几毫秒就发完，
+        // 请求在服务器那边一个接一个，在途请求数永远是 1，数不出并行
+        const THROTTLE = 20 * MiB
+        await h.begin(`maxRange=${MAX_RANGE}&throttle=${THROTTLE}`)
+        const mark = h.requests.mark()
+        await h.bridge('startSampler', 5)
+        const started = await startDownload(h, name)
+        expectWriting(started.task, 'direct', 'chunked')
         const ending = await waitEnding(h, name)
+        const sample = await stopSampler(h)
         expectEqual(ending.type, 'completed', 'the ending of the download')
         await assertFileOnDisk(h, name)
         await assertNoRecord(h, name)
+        await expectNoPartsDirectory(h, 'BH-8')
+        // 服务器把每个响应截到 10 MiB 以内；窗口仍按 50 MiB 的分片算，200 MiB 是 4 个
+        const served = h.requests.after(mark)
+        expect(
+          served.length > 0 &&
+            served.every(
+              (request) => request.end - request.start + 1 <= MAX_RANGE,
+            ),
+          'the server sent more than maxRange in one response',
+        )
+        expect(
+          sample.partFiles.join(' ') === 'part-0 part-1 part-2 part-3',
+          `the part files created: ${sample.partFiles.join(' ')}`,
+        )
+        expectEqual(
+          h.inFlight.peak(),
+          5,
+          'the peak number of downloads in flight',
+        )
+        h.measure('responses', served.length)
+        h.measure('samples', sample.samples)
+        h.measure('maxPartFilesSeen', sample.maxPartFiles)
+      },
+    },
+    {
+      id: 'BH-9',
+      title: '分块直写：authFailFrom=52428800，200 MiB，401 暂停后去掉参数继续',
+      async run(h) {
+        const name = MEDIUM.file
+        const size = demoFile(name).size
+        const CHUNK = 50 * MiB
+        await h.begin(`authFailFrom=${CHUNK}`)
+        const started = await startDownload(h, name)
+        expectWriting(started.task, 'direct', 'chunked')
+        const paused = await waitEnding(h, name)
+        expectEqual(paused.type, 'paused', 'the ending of the first run')
+        expectEqual(paused.payload.reason, 'error', 'the reason of the pause')
+        const error = paused.payload.error ?? {}
+        expectEqual(error.code, 'ERR_HTTP', 'the error code of the pause')
+        expectEqual(error.httpStatus, 401, 'the HTTP status of the pause')
+        expectWriting(paused.payload.task, 'direct', 'chunked')
+        // 401 不中止已经在下载的分片：第一片下完并提交之后才暂停
+        expectEqual(paused.payload.task.loaded, CHUNK, 'loaded at the pause')
+        expectEqual(
+          paused.payload.task.savedSize,
+          CHUNK,
+          'savedSize at the pause',
+        )
+        // 去掉参数：页面重新打开（地址栏上没有故障参数了），从任务行点「继续」
+        await h.page.navigate(h.pageUrl(''))
+        await h.page.ready()
+        await waitRowStatus(h, name, '已暂停')
+        const mark = h.requests.mark()
+        const ending = await resumeFromRow(h, name)
+        expectEqual(ending.type, 'completed', 'the ending after the resume')
+        await assertFileOnDisk(h, name)
+        await assertNoRecord(h, name)
+        await expectNoPartsDirectory(h, 'BH-9')
+        // 续传只请求 401 的那三片
+        const ranges = requestedRanges(h.requests.after(mark))
+        expect(
+          JSON.stringify(ranges) ===
+            JSON.stringify([
+              [CHUNK, 2 * CHUNK - 1],
+              [2 * CHUNK, 3 * CHUNK - 1],
+              [3 * CHUNK, size - 1],
+            ]),
+          `the ranges requested after the resume: ${JSON.stringify(ranges)}`,
+        )
+      },
+    },
+    {
+      id: 'BH-10',
+      title:
+        '分块直写：中速 200 MiB，暂停后删掉 part-0、把 part-1 截短一半，继续时只重下这两个窗口',
+      async run(h) {
+        const name = MEDIUM.file
+        await h.begin(MEDIUM.search)
+        const started = await startDownload(h, name)
+        expectWriting(started.task, 'direct', 'chunked')
+        await reachStopAt(h, name)
+        const paused = await pauseFromRow(h, name)
+        expectEqual(paused.reason, 'user', 'the reason of the pause')
+        expectEqual(
+          paused.task.savedSize,
+          paused.task.loaded,
+          'savedSize at the pause',
+        )
+        expect(
+          paused.task.mergedSize >= STOP_AT,
+          `mergedSize at the pause is ${paused.task.mergedSize}, expected at least ${STOP_AT}`,
+        )
+        // 像另一个程序那样改动分块文件
+        const damage = await h.bridge('damageParts', {
+          remove: [partFile(0)],
+          truncate: { [partFile(1)]: 0.5 },
+        })
+        expectEqual(
+          damage.removed.join(','),
+          partFile(0),
+          'the part file removed',
+        )
+        expectEqual(
+          damage.truncated[0]?.after,
+          MEDIUM.chunk / 2,
+          'the size of the truncated part file',
+        )
+        const mark = h.requests.mark()
+        const ending = await resumeFromRow(h, name)
+        expectEqual(ending.type, 'completed', 'the ending after the resume')
+        await assertFileOnDisk(h, name)
+        await assertNoRecord(h, name)
+        await expectNoPartsDirectory(h, 'BH-10')
+        // 窗口 0、1 的范围被重新请求；从窗口 2 到暂停时已提交的最后一个窗口都没有；再往后的本来就要下
+        const afterResume = h.requests.after(mark)
+        const ranges = requestedRanges(afterResume)
+        expect(
+          JSON.stringify(ranges.slice(0, 2)) ===
+            JSON.stringify([
+              [0, MEDIUM.chunk - 1],
+              [MEDIUM.chunk, 2 * MEDIUM.chunk - 1],
+            ]),
+          `the ranges requested after the resume: ${JSON.stringify(ranges)}`,
+        )
+        expectNoRerequest(h, afterResume.slice(2), [
+          {
+            id: name,
+            start: 2 * MEDIUM.chunk,
+            end: paused.task.mergedSize - 1,
+          },
+        ])
+        const rest = ranges.slice(2)
+        expect(
+          rest.length > 0 &&
+            rest[0][0] === paused.task.mergedSize &&
+            rest[rest.length - 1][1] === demoFile(name).size - 1,
+          `the ranges requested after the resume: ${JSON.stringify(ranges)}`,
+        )
+        h.measure('savedSizeAtPause', paused.task.savedSize)
+        h.measure('requestsAfterResume', ranges.length)
+      },
+    },
+    {
+      id: 'BH-11',
+      title: '分块直写：failRange=2，200 MiB，停滞暂停后去掉参数继续',
+      async run(h) {
+        const name = MEDIUM.file
+        const CHUNK = 50 * MiB
+        // 地址栏上没有 maxStallMs：用的是页面的默认。看门狗每 WATCHDOG_INTERVAL_MS 一拍，预算用尽之后
+        // 最多再等一拍才中止；再留 1 秒给收尾与事件传递
+        const stallBudgetMs = /** @type {number} */ (
+          pageDefaults('').defaults.maxStallMs
+        )
+        const pauseLimitMs =
+          stallBudgetMs + CONSTANTS.WATCHDOG_INTERVAL_MS + 1000
+        await h.begin('failRange=2')
+        const started = await startDownload(h, name)
+        expectWriting(started.task, 'direct', 'chunked')
+        const paused = await waitEnding(h, name)
+        expectEqual(paused.type, 'paused', 'the ending of the first run')
+        expectEqual(paused.payload.reason, 'error', 'the reason of the pause')
+        const error = paused.payload.error ?? {}
+        expectEqual(
+          error.code,
+          'ERR_CHUNK_FAILED',
+          'the error code of the pause',
+        )
+        expectEqual(error.httpStatus, 500, 'the HTTP status of the pause')
+        expectWriting(paused.payload.task, 'direct', 'chunked')
+        expectEqual(
+          paused.payload.task.savedSize,
+          paused.payload.task.loaded,
+          'savedSize at the pause',
+        )
+        const events = await eventsOf(h, name)
+        // 停滞预算之内就暂停了：从最后一个进度快照到暂停
+        const lastProgress = events
+          .filter((event) => event.type === 'progress')
+          .at(-1)
+        const quietMs = lastProgress
+          ? Math.round(paused.at - lastProgress.at)
+          : -1
+        expect(
+          quietMs > 0 && quietMs <= pauseLimitMs,
+          `the pause came ${quietMs} ms after the last progress, outside the stall budget of ${stallBudgetMs} ms`,
+        )
+        // 只记录不断言：全程 loaded − savedSize 的最大值
+        h.measure(
+          'maxUnsavedBytes',
+          Math.max(
+            0,
+            ...events.map((event) =>
+              event.payload.task
+                ? Number(event.payload.task.loaded) -
+                  Number(event.payload.task.savedSize)
+                : 0,
+            ),
+          ),
+        )
+        h.measure('quietMs', quietMs)
+        h.measure('stallBudgetMs', stallBudgetMs)
+        h.measure('savedSizeAtPause', paused.payload.task.savedSize)
+        // 去掉参数：页面重新打开（地址栏上没有故障参数了），从任务行点「继续」
+        await h.page.navigate(h.pageUrl(''))
+        await h.page.ready()
+        await waitRowStatus(h, name, '已暂停')
+        const mark = h.requests.mark()
+        const ending = await resumeFromRow(h, name)
+        expectEqual(ending.type, 'completed', 'the ending after the resume')
+        await assertFileOnDisk(h, name)
+        await assertNoRecord(h, name)
+        await expectNoPartsDirectory(h, 'BH-11')
+        // 续传只请求一直失败的那一片
+        const ranges = requestedRanges(h.requests.after(mark))
+        expect(
+          JSON.stringify(ranges) ===
+            JSON.stringify([[2 * CHUNK, 3 * CHUNK - 1]]),
+          `the ranges requested after the resume: ${JSON.stringify(ranges)}`,
+        )
       },
     },
     {
@@ -2271,20 +3162,33 @@ export const SCENARIOS = /** @type {Scenario[]} */ (
         const first = 'demo-200MiB.bin'
         const second = 'demo-10MiB.bin'
         await h.begin(MEDIUM.search)
+        await h.bridge('startSampler', 20)
+        // 页面在点「下载」的那一刻读选项：第一个任务点了、等到它 started，再勾「另存为」点第二个
         await h.page.setCheckbox('opt-save-as', false)
-        const firstStart = startDownload(h, first)
+        await startDownload(h, first)
         await h.page.setCheckbox('opt-save-as', true)
-        const secondStart = startDownload(h, second)
-        await Promise.all([firstStart, secondStart])
+        await startDownload(h, second)
         const endings = await Promise.all([
           waitEnding(h, first),
           waitEnding(h, second),
         ])
+        const sample = await stopSampler(h)
         expectEqual(endings[0].type, 'completed', `the ending of ${first}`)
         expectEqual(endings[1].type, 'completed', `the ending of ${second}`)
         await assertFileOnDisk(h, first)
         await assertFileOnDisk(h, second)
+        // 第一个任务的分块目录结束时不存在；第二个任务全程没有分块目录
+        // （采样器见过的分块目录只有第一个任务的）
+        await expectNoPartsDirectory(h, 'BH-13')
+        expect(
+          sample.partsDirectories.length === 1 &&
+            sample.partsDirectories.every((partsName) =>
+              partsName.startsWith(`${first}.`),
+            ),
+          `the parts directories seen while the two downloads were running: ${sample.partsDirectories.join(', ')}`,
+        )
         h.measure('inFlightPeak', h.inFlight.peak())
+        h.measure('samples', sample.samples)
       },
     },
     {
@@ -2293,29 +3197,289 @@ export const SCENARIOS = /** @type {Scenario[]} */ (
       async run(h) {
         const name = 'demo-0MiB.bin'
         await h.begin()
+        // 另存为那一遍此时按第一批的临时规则走缓冲写盘（T5）：两种落盘机制的写入方式断言由 T10 补
         for (const saveAs of [false, true]) {
+          const kind = saveAs ? 'save-as' : 'directory'
           await h.page.setCheckbox('opt-save-as', saveAs)
           await startDownload(h, name)
           const ending = await waitEnding(h, name)
           expectEqual(
             ending.type,
             'completed',
-            `the ending of the ${saveAs ? 'save-as' : 'directory'} download`,
+            `the ending of the ${kind} download`,
           )
-          expectEqual(
-            await h.bridge('fileSize', name),
-            0,
-            `the size of ${name} on disk`,
-          )
-          expectEqual(
-            await h.bridge('sha256', name),
-            demoFile(name).sha256,
-            `the sha-256 of ${name}`,
-          )
+          await assertFileOnDisk(h, name)
           await assertNoRecord(h, name)
+          await expectNoPartsDirectory(h, `BH-14 (${kind})`)
           // 下一遍从头来：文件删掉
           await h.bridge('removeEntry', name)
         }
+      },
+    },
+    {
+      id: 'BH-19',
+      title:
+        '目录里已有下完的 1200 MiB 文件，覆盖重试时拼接途中暂停：listTasks() 不当残留，继续后不发请求',
+      timeoutMs: BIG_SCENARIO_TIMEOUT_MS,
+      async run(h) {
+        const name = BIG.file
+        await h.begin()
+        // 目录里留着下载完的 1200 MiB 文件（BH-2 跑完留下来的就是）；--quick 下没有 BH-2，这里不限速先下一遍
+        if ((await h.bridge('fileSize', name)) !== BIG.size) {
+          await startDownload(h, name)
+          const prepared = await waitEnding(h, name, {
+            timeoutMs: WAIT.big,
+          })
+          expectEqual(
+            prepared.type,
+            'completed',
+            'the ending of the download that puts the file there',
+          )
+          await assertFileOnDisk(h, name)
+        }
+        // 不勾任何选项再下载同一个文件：撞上同名文件，任务行的按钮换成「覆盖并重试」
+        await h.page.clickDownload(name)
+        // 拼接刚起步（loaded 满了的那一刻）就替用户点暂停
+        const alreadyArmed = await h.bridge('armPauseWhenFull', name)
+        expectEqual(alreadyArmed, false, 'a pause was already armed')
+        const after = await h.eventsLength()
+        const overwriteAt = Date.now()
+        const started = await overwriteFromRow(h, name)
+        expectWriting(started.task, 'direct', 'chunked')
+        const paused = await waitForEvent(h, name, 'paused', {
+          after,
+          timeoutMs: WAIT.big,
+        })
+        h.measure('overwriteToPauseMs', Date.now() - overwriteAt)
+        expectEqual(paused.payload.reason, 'user', 'the reason of the pause')
+        expectWriting(paused.payload.task, 'direct', 'chunked')
+        expectEqual(paused.payload.task.loaded, BIG.size, 'loaded at the pause')
+        expectEqual(
+          paused.payload.task.savedSize,
+          BIG.size,
+          'savedSize at the pause',
+        )
+        // 范围齐了、拼接没做成：listTasks() 不把它当残留——记录、分块目录都在，目标文件还是原来那一个
+        const tasks = await h.page.evaluate(
+          'window.__check.manager.listTasks()',
+        )
+        const listed = tasks.find(
+          (/** @type {{ id: string }} */ task) => task.id === name,
+        )
+        expect(
+          listed !== undefined,
+          'the paused task is no longer listed by listTasks()',
+        )
+        expectEqual(listed?.assembled, false, 'assembled of the listed task')
+        expectEqual(
+          (await h.bridge('partsDirectoryNames')).length,
+          1,
+          'parts directories at the pause',
+        )
+        expectEqual(
+          await h.bridge('fileSize', name),
+          BIG.size,
+          `the size of ${name} on disk`,
+        )
+        const mark = h.requests.mark()
+        const ending = await resumeFromRow(h, name)
+        expectEqual(ending.type, 'completed', 'the ending after the resume')
+        expectEqual(
+          h.requests.after(mark).length,
+          0,
+          'requests the server received after the resume',
+        )
+        await assertFileOnDisk(h, name)
+        await assertNoRecord(h, name)
+        await expectNoPartsDirectory(h, 'BH-19')
+      },
+    },
+    {
+      id: 'BH-20',
+      title:
+        '中速 200 MiB，分块目录删不掉时以 completed 结束、记录保留：缺省取消删掉完整的文件，removeFile: false 保留它，继续只清理分块目录',
+      async run(h) {
+        const name = MEDIUM.file
+        const size = demoFile(name).size
+        const WHOLE_NOTE =
+          '文件已完整，点『继续』只清理分块目录（不需要网络）；『取消』会连同文件一起删除'
+        /**
+         * 下载到已保存 50 MiB，在本任务的分块目录里种一个带文件的子目录，等它以 completed 结束：
+         * 记录与分块目录都还在。然后刷新页面，等任务行恢复成「已暂停」。
+         */
+        const completeWithLeftover = async () => {
+          await h.begin(MEDIUM.search, { keep: [] })
+          const started = await startDownload(h, name)
+          expectWriting(started.task, 'direct', 'chunked')
+          await waitSaved(h, name, STOP_AT)
+          const seeded = await h.bridge('seedPartsSubdir')
+          const ending = await waitEnding(h, name)
+          expectEqual(ending.type, 'completed', 'the ending of the download')
+          await assertFileOnDisk(h, name)
+          // completed 之后记录还在：分块目录没删干净，不算残留
+          const tasks = await h.page.evaluate(
+            'window.__check.manager.listTasks()',
+          )
+          const listed = tasks.find(
+            (/** @type {{ id: string }} */ task) => task.id === name,
+          )
+          expect(
+            listed !== undefined,
+            'the task is no longer listed after it completed with its parts directory left behind',
+          )
+          expectEqual(listed?.assembled, true, 'assembled of the listed task')
+          expectEqual(listed?.loaded, size, 'loaded of the listed task')
+          expectEqual(listed?.savedSize, size, 'savedSize of the listed task')
+          // 分块目录还在：分块文件已经删了，只剩种下的子目录
+          const partsNames = /** @type {string[]} */ (
+            await h.bridge('partsDirectoryNames')
+          )
+          expectEqual(
+            partsNames.join(','),
+            seeded.parts,
+            'parts directories after the download',
+          )
+          const left = /** @type {unknown[]} */ (
+            await h.bridge('partsFiles', seeded.parts)
+          )
+          expectEqual(left.length, 0, 'files left in the parts directory')
+          // 刷新页面：这一行是「已暂停」，附注说明文件已完整
+          await h.page.reload()
+          await h.page.ready()
+          await waitRowStatus(h, name, '已暂停')
+          const note = await waitUntil(() => h.page.rowNote(name), {
+            timeoutMs: WAIT.start,
+            label: `the note on the task row of ${name}`,
+          })
+          expectEqual(
+            note,
+            WHOLE_NOTE,
+            'the note on the task row after the reload',
+          )
+        }
+        /**
+         * 前两遍取消之后记录已删，没人再清分块目录：脚本自己清掉种下的子目录与剩下的空分块目录，
+         * 核对根目录里没有 .parts 结尾的条目。
+         *
+         * @param {number} pass
+         */
+        const cleanUpParts = async (pass) => {
+          const left = /** @type {string[]} */ (
+            await h.bridge('removePartsDirectory')
+          )
+          expectEqual(
+            left.join(','),
+            '',
+            `parts directories left after the clean-up of pass ${pass}`,
+          )
+          await expectNoPartsDirectory(h, `BH-20 (pass ${pass})`)
+        }
+
+        // 第一遍：页面上的「取消」。确认框的文案对这种任务要属实
+        await completeWithLeftover()
+        let consequence = ''
+        const firstCancelled = await cancelFromRow(h, name, {
+          beforeConfirm: async () => {
+            consequence = await h.page.dialogConsequence()
+          },
+        })
+        expect(
+          consequence.includes('会删除已经下载完整的文件'),
+          `the cancel dialog says: ${show(consequence)}`,
+        )
+        expect(
+          !consequence.includes('未完成'),
+          `the cancel dialog says: ${show(consequence)}`,
+        )
+        expectEqual(
+          firstCancelled.fileRemoved,
+          true,
+          'fileRemoved of the cancel from the page',
+        )
+        expectEqual(
+          firstCancelled.partsRemoved,
+          false,
+          'partsRemoved of the cancel from the page',
+        )
+        expectEqual(
+          await h.bridge('fileSize', name),
+          -1,
+          `the size of ${name} on disk`,
+        )
+        await assertNoRecord(h, name)
+        // 分块目录还在（库删不掉它）；任务行如实说它没有删除
+        expectEqual(
+          (await h.bridge('partsDirectoryNames')).length,
+          1,
+          'parts directories after the cancel',
+        )
+        expectEqual(
+          await h.page.rowNote(name),
+          '分块目录没有删除',
+          'the note on the task row after the cancel',
+        )
+        await cleanUpParts(1)
+
+        // 第二遍：不经页面的按钮（示例页没有「取消但保留文件」的入口），脚本直接调 cancel(id, { removeFile: false })
+        await completeWithLeftover()
+        const reply = await h.page.evaluate(
+          `window.__check.manager.cancel(${JSON.stringify(name)}, { removeFile: false })`,
+        )
+        expectEqual(
+          reply.fileRemoved,
+          false,
+          'fileRemoved in the reply of cancel()',
+        )
+        expectEqual(
+          reply.partsRemoved,
+          false,
+          'partsRemoved in the reply of cancel()',
+        )
+        const cancelled = (await eventsOf(h, name))
+          .filter((event) => event.type === 'cancelled')
+          .at(-1)
+        expect(
+          cancelled !== undefined,
+          'no cancelled event for the cancel() from the script',
+        )
+        expectEqual(
+          cancelled?.payload.fileRemoved,
+          false,
+          'fileRemoved in the cancelled event',
+        )
+        expectEqual(
+          cancelled?.payload.partsRemoved,
+          false,
+          'partsRemoved in the cancelled event',
+        )
+        await assertFileOnDisk(h, name)
+        await assertNoRecord(h, name)
+        expectEqual(
+          (await h.bridge('partsDirectoryNames')).length,
+          1,
+          'parts directories after the cancel',
+        )
+        expectEqual(
+          await h.page.rowNote(name),
+          '未完成的文件没有删除；分块目录没有删除',
+          'the note on the task row after the cancel',
+        )
+        await cleanUpParts(2)
+
+        // 第三遍：脚本先删掉自己种下的子目录，再点「继续」：只清理分块目录，不发请求
+        await completeWithLeftover()
+        await h.bridge('removePartsSubdir')
+        const mark = h.requests.mark()
+        const ending = await resumeFromRow(h, name)
+        expectEqual(ending.type, 'completed', 'the ending after the resume')
+        expectEqual(
+          h.requests.after(mark).length,
+          0,
+          'requests the server received after the resume',
+        )
+        await assertFileOnDisk(h, name)
+        await assertNoRecord(h, name)
+        await expectNoPartsDirectory(h, 'BH-20 (pass 3)')
       },
     },
   ])
@@ -2408,11 +3572,11 @@ async function runScenario(scenario, setup) {
       guard(h)
       return setup.page.evaluate('window.__check.events.length')
     },
-    begin: async (search = '') => {
+    begin: async (search = '', { keep = [BIG.file] } = {}) => {
       guard(h)
       await setup.page.navigate(h.pageUrl(search))
       await setup.page.ready()
-      await h.bridge('reset')
+      await h.bridge('reset', keep)
       await setup.page.reload()
       await setup.page.ready()
       setup.page.takeErrors()
@@ -2446,10 +3610,12 @@ async function runScenario(scenario, setup) {
   /** @type {string | undefined} */
   let detail
   try {
+    // 上限按场景自己的来（BH-2、BH-19 要下 1200 MiB）。超时之后它的步骤可能还在跑：之后每一步一碰页面就停
+    const limit = scenario.timeoutMs ?? SCENARIO_TIMEOUT_MS
     await withTimeout(
       scenario.run(h),
-      SCENARIO_TIMEOUT_MS,
-      `the scenario exceeded ${SCENARIO_TIMEOUT_MS} ms`,
+      limit,
+      `the scenario exceeded ${limit} ms`,
     )
   } catch (caught) {
     ending = 'failed'
