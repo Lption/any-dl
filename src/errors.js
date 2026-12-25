@@ -38,8 +38,10 @@ const MESSAGES = Object.freeze({
   ERR_BAD_RESPONSE: 'The server sent a malformed or inconsistent response',
   ERR_HTTP: 'The server replied with a non-retryable status',
   ERR_CHUNK_FAILED: 'A chunk kept failing after all retries',
-  ERR_WRITE_FAILED: 'Writing to the target file failed',
-  ERR_FILE_CHANGED: 'The target file was truncated or removed repeatedly',
+  ERR_WRITE_FAILED:
+    'Writing to the target file failed, or the target file does not have the expected size after the final write',
+  ERR_FILE_CHANGED:
+    'The target file or a part file was truncated or removed repeatedly',
   ERR_INCOMPLETE: 'The download ended with an incomplete file',
   ERR_PROTOCOL: 'The worker received a message it did not understand',
 })

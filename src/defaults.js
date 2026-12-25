@@ -37,6 +37,14 @@ export const CONSTANTS = Object.freeze({
   DB_VERSION: 1,
   /** Web Locks 的名字前缀，后面接任务 id */
   LOCK_PREFIX: 'any-dl:',
+  /** 拼接时每次从分块文件读出多少字节写进目标文件：内存里一次只有这一个片段 */
+  ASSEMBLY_READ_BYTES: 8 * MiB,
+  /** 分块目录名里文件名那一段的字节上限（整个名字不超过 63 字节，给后缀与随机段留位置） */
+  PARTS_PREFIX_MAX_BYTES: 48,
+  /** 分块目录名的后缀；分块目录残留时使用方凭它辨认 */
+  PARTS_DIR_SUFFIX: '.parts',
+  /** 分块文件名的前缀，后面接窗口序号 */
+  PART_FILE_PREFIX: 'part-',
 })
 
 /** 7 个运行参数的键，顺序即解析结果的键顺序 */

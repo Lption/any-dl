@@ -2,7 +2,8 @@
  * 合并写盘：把缓冲里从 `mergedSize` 起的连续分片写进目标文件，以及删除目标文件。
  *
  * 「先写文件、后更新记录」：任何时刻崩溃，磁盘上的内容只会多于记录声明的进度，重跑时重写同一段即可。
- * 记录的改动先落库，成功之后才写回内存。文件系统异常到错误码的映射全库只在这里做。
+ * 记录的改动先落库，成功之后才写回内存。文件系统异常到错误码的映射全库只在这里做（`fileError()`），
+ * 直接写盘的三个文件经导入复用它。
  * 不碰 `self`、IndexedDB 与锁。
  */
 
@@ -43,10 +44,10 @@ function nameOf(error) {
  * 带上出错的步骤和浏览器给的名字、原因。
  *
  * @param {unknown} error
- * @param {'getFile' | 'createWritable' | 'write' | 'close'} step
+ * @param {import('../types.js').FsStep} step
  * @returns {DownloadError}
  */
-function fileError(error, step) {
+export function fileError(error, step) {
   const name = nameOf(error)
   const permission = name === 'NotAllowedError' || name === 'SecurityError'
   const mapped = new DownloadError(
@@ -63,13 +64,14 @@ function fileError(error, step) {
 }
 
 /**
- * 目标文件在磁盘上有多少字节；文件不存在时为 `-1`。
+ * 目标文件在磁盘上有多少字节；文件不存在时为 `-1`。直接写盘的两个写入端校验已提交范围时也用它，
+ * 所以导出：不另写一遍。
  *
  * @param {FileSystemFileHandle} fileHandle
  * @returns {Promise<number>}
  * @throws {DownloadError} 读不到文件时抛 `ERR_PERMISSION_DENIED` 或 `ERR_WRITE_FAILED`
  */
-async function sizeOnDisk(fileHandle) {
+export async function sizeOnDisk(fileHandle) {
   try {
     return (await fileHandle.getFile()).size
   } catch (error) {

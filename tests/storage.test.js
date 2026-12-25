@@ -759,6 +759,90 @@ describe('createStore · apply', () => {
     })
   })
 
+  /** 直接写盘加的 6 个字段，按字母序 */
+  const DIRECT_FIELDS = [
+    'assembled',
+    'directLayout',
+    'directoryHandle',
+    'partsName',
+    'writeMode',
+    'written',
+  ]
+
+  // TC-025
+  it('stores and reads back the six fields a direct-writing record adds', async () => {
+    await withStore(async (store, db) => {
+      const directoryHandle = { kind: 'directory', name: 'downloads' }
+      const written = [{ start: 0, end: 99 }]
+      await store.apply({
+        putTask: /** @type {TaskRecord} */ ({
+          ...task('D'),
+          writeMode: 'direct',
+          directLayout: 'chunked',
+          written,
+          directoryHandle,
+          partsName: 'd.12345678.parts',
+          assembled: false,
+          // 运行期的东西不落库
+          received: [
+            { start: 0, end: 99 },
+            { start: 200, end: 299 },
+          ],
+        }),
+      })
+
+      const stored = await store.getTask('D')
+      assert.ok(stored)
+      assert.deepEqual(stored, {
+        ...task('D'),
+        writeMode: 'direct',
+        directLayout: 'chunked',
+        written,
+        directoryHandle,
+        partsName: 'd.12345678.parts',
+        assembled: false,
+      })
+      assert.deepEqual(
+        Object.keys(stored).sort(),
+        [...RECORD_FIELDS, ...DIRECT_FIELDS].sort(),
+      )
+      // 原来的 10 个字段照旧，数据库版本不变
+      assert.equal(db.version, 1)
+    })
+  })
+
+  // TC-026：0.1.0 形状的记录没有这六个字段
+  it('leaves the six new fields absent on a record that does not have them', async () => {
+    await withStore(async (store) => {
+      await store.apply({ putTask: task('A') })
+      const legacy = await store.getTask('A')
+      assert.ok(legacy)
+      for (const field of DIRECT_FIELDS) {
+        assert.equal(field in legacy, false, `${field} should be absent`)
+      }
+      assert.deepEqual(Object.keys(legacy).sort(), RECORD_FIELDS)
+
+      // 只有其中几个的记录（单文件直写的形状）：有几个写几个，不多出值为 undefined 的键
+      await store.apply({
+        putTask: /** @type {TaskRecord} */ ({
+          ...task('S'),
+          writeMode: 'direct',
+          directLayout: 'single-file',
+          written: [],
+        }),
+      })
+      const single = await store.getTask('S')
+      assert.ok(single)
+      assert.deepEqual(
+        Object.keys(single).sort(),
+        [...RECORD_FIELDS, 'directLayout', 'writeMode', 'written'].sort(),
+      )
+      assert.equal('directoryHandle' in single, false)
+      assert.equal('partsName' in single, false)
+      assert.equal('assembled' in single, false)
+    })
+  })
+
   it('runs applies in call order, so the last write to a key wins', async () => {
     await withStore(async (store) => {
       const second = chunk('A', 0, 9, { updatedAt: 5000 })

@@ -15,7 +15,7 @@
  * @param {ByteRange[]} covered
  * @returns {ByteRange[]}
  */
-function coalesce(covered) {
+export function coalesce(covered) {
   const sorted = [...covered].sort((a, b) => a.start - b.start || a.end - b.end)
   /** @type {ByteRange[]} */
   const merged = []
@@ -98,14 +98,18 @@ export function subtract(range, covered) {
 }
 
 /**
- * 还缺的字节：按 `chunkSize` 这个「规划粒度」铺满 `[0, fileSize)`，再扣掉已经写进文件的
- * `[0, mergedSize)` 和已经缓冲的分片。
+ * 还缺的字节：按 `chunkSize` 这个「规划粒度」铺满 `[0, fileSize)`，再扣掉已经覆盖的部分。
+ *
+ * 「已经覆盖」按写入方式取：缓冲写盘是已经写进文件的 `[0, mergedSize)` 加已经缓冲的分片；
+ * 直接写盘是 `record.received`——已接收的范围，含写进了流还没提交的那部分（没提交的刷新之后本来就不算数，
+ * 但在同一次运行里它们在途或已在交换文件里，不必再请求）。记录上没有 `received` 时（没有运行的时候）
+ * 按 `written` 算，与 `[...written]` 相同。
  *
  * 规划粒度与记录里的 `chunkSize` 是两回事：后者是任务参数，全程不变；这里的 `chunkSize`
  * 正常情况下等于它，服务器截短 Range 时取 `min(record.chunkSize, rangeLimit)`。结果对任何
- * 粒度都成立，因为已合并、已缓冲都是用差集扣掉的，分片边界不必落在网格上。
+ * 粒度都成立，因为已覆盖的部分都是用差集扣掉的，分片边界不必落在网格上。
  *
- * 输出按 `start` 升序，第一个区间就是从 `mergedSize` 起的那个缺口（缺口优先调度依赖这一点）。
+ * 输出按 `start` 升序，第一个区间就是从 0 起的那个缺口（缺口优先调度依赖这一点）。
  * 差集切出来的小区间原样保留，不再按 `chunkSize` 重切。
  *
  * @param {TaskRecord} record
@@ -118,10 +122,14 @@ export function pendingRanges(record, chunkSize) {
   if (fileSize == null) {
     throw new RangeError('pendingRanges needs a record whose fileSize is known')
   }
-  const covered = coalesce([
-    ...(mergedSize > 0 ? [{ start: 0, end: mergedSize - 1 }] : []),
-    ...(chunks ?? []),
-  ])
+  const covered = coalesce(
+    record.writeMode === 'direct'
+      ? (record.received ?? record.written ?? [])
+      : [
+          ...(mergedSize > 0 ? [{ start: 0, end: mergedSize - 1 }] : []),
+          ...(chunks ?? []),
+        ],
+  )
   /** @type {ByteRange[]} */
   const pending = []
   let index = 0
@@ -150,4 +158,54 @@ export function contiguousPrefix(record) {
     cursor = chunk.end + 1
   }
   return prefix
+}
+
+/**
+ * 从 0 起连续覆盖了多少字节。`ranges` 是已经整理过的列表（升序、互不相交）；第一段不从 0 起就是 0。
+ * 直接写盘的 `mergedSize` 就是 `prefixLength(written)`。
+ *
+ * @param {ByteRange[]} ranges
+ * @returns {number}
+ */
+export function prefixLength(ranges) {
+  let end = 0
+  for (const piece of ranges) {
+    if (piece.start !== end) break
+    end = piece.end + 1
+  }
+  return end
+}
+
+/**
+ * 覆盖的字节总数。`ranges` 是已经整理过的列表；互相重叠的输入要先 `coalesce()` 再算，否则会重复计。
+ * 不改动入参。
+ *
+ * @param {ByteRange[]} ranges
+ * @returns {number}
+ */
+export function coveredSize(ranges) {
+  return ranges.reduce((sum, piece) => sum + (piece.end - piece.start + 1), 0)
+}
+
+/**
+ * 是否完整覆盖 `[start, end)`（左闭右开）。`end <= start` 时没有字节要覆盖，为真。
+ * 写入端用它判断一个窗口、整个文件是否已经收齐。`ranges` 是升序、互不相交的列表，相接的几段连起来算。
+ *
+ * @param {ByteRange[]} ranges 已经整理过的列表
+ * @param {number} start
+ * @param {number} end
+ * @returns {boolean}
+ */
+export function covers(ranges, start, end) {
+  if (end <= start) return true
+  let cursor = start
+  for (const piece of ranges) {
+    // 整段落在游标之前的不用看
+    if (piece.end + 1 <= cursor) continue
+    // 游标处有缺口
+    if (piece.start > cursor) return false
+    cursor = piece.end + 1
+    if (cursor >= end) return true
+  }
+  return false
 }

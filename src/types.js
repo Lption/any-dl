@@ -10,6 +10,20 @@ export {}
 /* ------------------------------ 使用方可见的类型 ------------------------------ */
 
 /**
+ * 写入方式：`'direct'` 直接写盘（数据一到手就写进目标文件或它的分块文件），`'buffered'` 缓冲写盘
+ * （分片先落进 IndexedDB，攒够一批再合并进目标文件）。
+ *
+ * @typedef {'direct' | 'buffered'} WriteMode
+ */
+
+/**
+ * 直接写盘的落盘机制：`'chunked'` 分块直写（有目录句柄的任务，按 `chunkSize` 切成窗口分别写进分块文件，
+ * 到齐后拼接一次），`'single-file'` 单文件直写（另存为与只给 `fileHandle` 的任务，按位置写进目标文件一个文件）。
+ *
+ * @typedef {'chunked' | 'single-file'} DirectLayout
+ */
+
+/**
  * 传给 `manager.start()` 的任务描述。
  *
  * @typedef {object} DownloadTask
@@ -30,6 +44,7 @@ export {}
  * @property {number} [idleTimeoutMs] 一个请求多久没有任何字节到达就放弃这次尝试，默认 30000
  * @property {number} [mergeThresholdBytes] 已缓冲达到多少字节就在批末合并写盘，默认 1 GiB
  * @property {number} [maxStallMs] 一个任务多久没有任何进展就暂停，默认 5 分钟
+ * @property {WriteMode} [writeMode] 新建任务的写入方式，覆盖管理器的同名选项。有记录时不用；给了就必须与记录一致
  */
 
 /**
@@ -51,11 +66,15 @@ export {}
  * @property {string} fileName
  * @property {number | null} fileSize
  * @property {number} chunkSize
- * @property {number} mergedSize 已确认写入文件的字节数，对应 `[0, mergedSize)`
- * @property {number} bufferedSize 已落库、尚未写盘的分片字节总和
- * @property {number} loaded 等于 `mergedSize + bufferedSize`
+ * @property {number} mergedSize 已确认写入文件的字节数，对应 `[0, mergedSize)`：缓冲写盘是已合并的连续前缀，直接写盘是已提交范围的连续前缀
+ * @property {number} bufferedSize 缓冲写盘是已落库、尚未写盘的分片字节总和；直接写盘是 `loaded - mergedSize`（已接收但还不在连续前缀里的字节，含未提交的）
+ * @property {number} loaded 已接收的字节总数：缓冲写盘等于 `mergedSize + bufferedSize`，直接写盘是 `received` 覆盖的字节总数
+ * @property {number} savedSize 刷新或崩溃之后不会丢失、不需要重下的字节数：缓冲写盘等于 `loaded`，直接写盘是 `written` 覆盖的字节总数。恒有 `savedSize <= loaded`
+ * @property {WriteMode} writeMode 这个任务实际使用的写入方式
+ * @property {DirectLayout | null} directLayout 直接写盘的落盘机制；缓冲写盘为 `null`
+ * @property {boolean} assembled 分块直写的任务：目标文件是否已经拼接完成；其余任务恒为 `false`
  * @property {number} createdAt
- * @property {number} updatedAt 任务记录的 `updatedAt` 与最后一片的 `updatedAt` 取较大者
+ * @property {number} updatedAt 缓冲写盘取任务记录与最后一片的较大者；直接写盘是记录最近一次改动并落库的时间（接收分片不刷新它）
  */
 
 /**
@@ -68,6 +87,7 @@ export {}
  * @property {RunOptionDefaults} [defaults] 运行参数的默认值，只影响之后新建的任务
  * @property {number} [requestTimeoutMs] 每个跨线程请求的超时（毫秒），默认 30000；`0` 表示不超时
  * @property {boolean} [debug] 为 `true` 时在控制台打印收发的消息；下载地址的查询串与请求头的值打成占位符
+ * @property {WriteMode} [writeMode] 新建任务的默认写入方式，默认 `'direct'`
  * @property {ManagerEnv} [env] manager 读到的全局对象（定时器、控制台、能力探测），缺省是 `globalThis`。注入点，不进入公开文档
  */
 
@@ -80,7 +100,7 @@ export {}
  * @property {{ id: string, task: TaskInfo }} progress
  * @property {{ id: string, task: TaskInfo }} completed
  * @property {{ id: string, task: TaskInfo, reason: 'user' | 'error', error?: import('./errors.js').DownloadError }} paused
- * @property {{ id: string, fileRemoved: boolean }} cancelled
+ * @property {{ id: string, fileRemoved: boolean, partsRemoved?: boolean }} cancelled `partsRemoved` 只在分块直写的任务上出现：分块目录有没有删干净
  * @property {{ id: string, task?: TaskInfo, error: import('./errors.js').DownloadError }} error
  * @property {{ error: import('./errors.js').DownloadError }} workererror
  */
@@ -93,7 +113,7 @@ export {}
  * @property {(task: DownloadTask) => Promise<TaskInfo>} start 新建或继续一个任务，任务启动后 resolve
  * @property {(id: string, opts: ResumeOptions) => Promise<TaskInfo>} resume 按记录续传
  * @property {(id: string) => Promise<TaskInfo | null>} pause 运行中：任务结束后 resolve。以 `completed` 结束给最终快照；以 `cancelled` 结束或记录已不存在给 `null`；其余给当前快照。未运行：当前快照或 `null`
- * @property {(id: string, options?: { removeFile?: boolean }) => Promise<{ fileRemoved: boolean, outcome?: 'completed' }>} cancel 清理完成后 resolve；`removeFile` 缺省等于记录的 `owned`，`outcome` 只在 `'completed'` 时出现
+ * @property {(id: string, options?: { removeFile?: boolean }) => Promise<{ fileRemoved: boolean, partsRemoved?: boolean, outcome?: 'completed' }>} cancel 清理完成后 resolve；`removeFile` 缺省等于记录的 `owned`，`outcome` 只在 `'completed'` 时出现，`partsRemoved` 只在分块直写的任务上出现
  * @property {() => Promise<TaskInfo[]>} listTasks 未完成的任务
  * @property {(id: string) => Promise<TaskInfo | null>} getTask
  * @property {<K extends keyof DownloadEventMap>(event: K, listener: (payload: DownloadEventMap[K]) => void) => () => void} on 订阅事件，返回取消监听的函数
@@ -157,10 +177,19 @@ export {}
  * @property {number} chunkSize 任务参数，全程不变；规划粒度正常情况下等于它
  * @property {FileSystemFileHandle} fileHandle 续传时用
  * @property {boolean} owned 目标文件当前的内容（如果有）是本库写入的；只从假变真
- * @property {number} mergedSize 已确认写入文件的字节数
+ * @property {number} mergedSize 已确认写入文件的字节数：缓冲写盘是已合并进文件的连续前缀；直接写盘是已提交范围里从 0 起的连续前缀，提交时推导出来一并落库
  * @property {number} createdAt
- * @property {number} updatedAt 最近一次合并、重置或确定大小的时间
- * @property {ChunkRecord[]} [chunks] 仅运行期：按 `start` 升序、两两不重叠的分片
+ * @property {number} updatedAt 最近一次改动记录并落库的时间：合并、提交、重置或确定大小
+ * @property {ChunkRecord[]} [chunks] 仅运行期、仅缓冲写盘：按 `start` 升序、两两不重叠的分片
+ * @property {WriteMode} [writeMode] 写入方式。新建的记录一律显式写；读到缺失按 `'buffered'`，`prepare()` 会在内存里补齐
+ * @property {DirectLayout | null} [directLayout] 落盘机制；缓冲写盘写 `null`
+ * @property {ByteRange[]} [written] 已提交的范围：升序、两两不相交的闭区间（不变量 I2）；缓冲写盘恒为 `[]`。
+ *   它只在流的 `close()` 成功**并且**记录落库之后改变（I1、I3），一律用新数组替换、不就地修改
+ * @property {FileSystemDirectoryHandle} [directoryHandle] 只有分块直写有：目标文件所在的目录，续传时凭它找回分块目录
+ * @property {string} [partsName] 只有分块直写有：分块目录的名字
+ * @property {boolean} [assembled] 只有分块直写有：拼接流 `close()` 成功之后与 `owned` 同一次落库置真，之后不会变回假（I10）
+ * @property {ByteRange[]} [received] 仅运行期、仅直接写盘：已接收的范围，含写进了流还没提交的那部分。`run` 开始时等于 `written`；
+ *   `written` 覆盖的字节恒是它覆盖的字节的一部分（I9）。不落库，一律用新数组替换
  */
 
 /**
@@ -191,6 +220,63 @@ export {}
  * @property {number} start
  * @property {number} end
  * @property {number} total
+ */
+
+/**
+ * 文件系统调用出错的步骤名，写进 `fileError()` 的文案里。
+ *
+ * @typedef {'getFile' | 'createWritable' | 'write' | 'close' | 'getFileHandle' | 'getDirectoryHandle'
+ *          | 'entries' | 'removeEntry' | 'read'} FsStep
+ */
+
+/**
+ * 一个流（槽位）：分块直写一个窗口一个，单文件直写只有目标文件这一个。
+ *
+ * 槽位的三种状态不单设字段，由成员推出：**无流**是 `stream === null` 且没有段；**打开**是 `stream !== null`；
+ * **已关闭待落库**是 `stream === null` 而有段。
+ *
+ * @typedef {object} Slot
+ * @property {FileSystemWritableFileStream | null} stream 打开的流；没有流时为 `null`
+ * @property {ByteRange[]} segments 写进这个流、尚未提交的段
+ */
+
+/**
+ * `afterBatch()` 的返回值。前四个字段与缓冲写盘一期 `merge()` 之后的几条语句一一对应。
+ *
+ * @typedef {object} BatchResult
+ * @property {number} committed 这次新提交（合并）的字节数
+ * @property {boolean} reset 磁盘文件不可信、进度已归零（只有缓冲写盘会为真）
+ * @property {boolean} progress 要不要发一次 `progress`：缓冲写盘做过一次合并就发（含 0 字节），直接写盘是 `committed > 0`
+ * @property {boolean} done 文件已写满，循环直接结束（只有缓冲写盘「阈值合并恰好写满」为真）
+ * @property {boolean} drain 进入缺口优先（只有缓冲写盘会为真）
+ */
+
+/**
+ * `finalize()` 的返回值。
+ *
+ * @typedef {object} FinalizeResult
+ * @property {number} committed
+ * @property {boolean} progress
+ * @property {'refill' | 'done' | 'done-leftover' | 'incomplete'} outcome
+ *   `refill`：交还范围重新下载；`done-leftover`：文件已完整、分块目录没删干净，记录留给 `list` 重试；
+ *   `incomplete`：只有缓冲写盘会返回，`drive()` 发完 `progress` 再抛 `ERR_INCOMPLETE`
+ */
+
+/**
+ * 写入端。状态机只认这七个成员；`accept` 只有直接写盘的写入端实现（缓冲写盘的入账在 `persistChunk` 里）。
+ * 写入端不碰 `emit`：进度事件一律由 `drive()` 按返回值发。钩子以异常退出时返回值就丢了，
+ * 所以它们不在抛错之前做需要发事件的提交。
+ *
+ * @typedef {object} Sink
+ * @property {() => Promise<number>} open `run` 开始时调用一次，在初始进度之前；返回这次校验丢掉的范围数
+ * @property {() => Promise<boolean>} beforeBatch 每一批请求发出之前；返回它有没有做磁盘操作
+ * @property {((chunk: Chunk) => Promise<void>) | undefined} [accept]
+ * @property {() => Promise<BatchResult>} afterBatch 一批结束之后
+ * @property {(signal: AbortSignal) => Promise<FinalizeResult>} finalize 所有字节都到手之后；单文件直写不看 `signal`
+ * @property {(kind: 'paused' | 'error' | 'cancelled') => Promise<import('./errors.js').DownloadError | null>} settle
+ *   永不 reject，返回值只在「用户原因的 `paused`」时被采用
+ * @property {(newSize: number) => Promise<void>} reset 运行中文件大小变了；缓冲写入端不会被调用
+ * @property {import('./errors.js').DownloadError | null} failure 这次运行里写入端的第一个失败；缓冲写入端恒为 `null`
  */
 
 /**
@@ -246,10 +332,25 @@ export {}
  */
 
 /**
- * `start` 命令里的 `task`：使用方的原始字段，加上 manager 算出的 `fileHandle` 与 `owned`。
- * 7 个运行参数保持使用方给的原始值，没传的键不存在。
+ * 目录句柄加上 `entries()`：`lib.dom` 没有声明这个成员，它在 Chromium 116 起就有（API 一开始就有）。
+ * 逐条产出 `[名字, 句柄]`。用到时把目录句柄断言成它。
  *
- * @typedef {DownloadTask & { fileHandle: FileSystemFileHandle, owned: boolean }} StartTask
+ * @typedef {FileSystemDirectoryHandle & {
+ *   entries(): AsyncIterable<[string, FileSystemHandle]>,
+ * }} IterableDirectoryHandle
+ */
+
+/**
+ * `start` 命令里的 `task`：使用方的原始字段，加上 manager 算出的 `fileHandle` 与 `owned`，
+ * 以及分块直写需要的 `directLayout`、`directoryHandle`、`partsName`（由 manager 按任务拿不拿得到目录句柄定，
+ * 只读）。7 个运行参数保持使用方给的原始值，没传的键不存在。
+ *
+ * @typedef {DownloadTask & {
+ *   fileHandle: FileSystemFileHandle,
+ *   owned: boolean,
+ *   directLayout?: DirectLayout,
+ *   partsName?: string,
+ * }} StartTask
  */
 
 /**
@@ -309,6 +410,7 @@ export {}
  * @property {RunOptionDefaults} [defaults] 仅 `start`
  * @property {string} [id] `pause`、`cancel`、`get` 的任务 id
  * @property {boolean} [removeFile] 仅 `cancel`
+ * @property {boolean} [removeParts] 仅 `cancel`：分块直写的任务要不要连分块目录一起删；缺省为真
  */
 
 /**
@@ -335,6 +437,7 @@ export {}
  * @property {'user' | 'error'} [reason]
  * @property {SerializedError} [error]
  * @property {boolean} [fileRemoved]
+ * @property {boolean} [partsRemoved] 仅 `cancelled`、仅分块直写的任务：分块目录有没有删干净
  */
 
 /**
@@ -380,15 +483,16 @@ export {}
  * @typedef {object} CancelReply
  * @property {boolean} fileRemoved
  * @property {'completed'} [outcome]
+ * @property {boolean} [partsRemoved] 仅分块直写的任务：分块目录有没有删干净
  */
 
 /* ------------------------------ manager 内部类型 ------------------------------ */
 
 /**
- * `get` 应答里的完整快照：`TaskInfo` 加上目标文件句柄与 `owned`。
- * 只有读取记录用得到，manager 对外（`getTask()`）时剥离后两个字段。
+ * `get` 应答里的完整快照：`TaskInfo` 加上目标文件句柄与 `owned`，分块直写的记录另有目录句柄与分块目录的名字。
+ * 只有读取记录用得到，manager 对外（`getTask()`）时剥离这些字段。
  *
- * @typedef {TaskInfo & Partial<Pick<TaskRecord, 'fileHandle' | 'owned'>>} TaskDetail
+ * @typedef {TaskInfo & Partial<Pick<TaskRecord, 'fileHandle' | 'owned' | 'directoryHandle' | 'partsName'>>} TaskDetail
  */
 
 /**
@@ -423,6 +527,7 @@ export {}
  * @property {unknown} [Worker]
  * @property {unknown} [indexedDB]
  * @property {{ any?: unknown } | undefined} [AbortSignal]
+ * @property {Crypto} [crypto] 生成随机 uuid 用（分块目录的名字）；缺省用全局的 `crypto`
  */
 
 /* --------------------------- 两个共用小工具的返回类型 --------------------------- */

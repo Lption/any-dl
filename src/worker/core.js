@@ -1,6 +1,7 @@
 /**
  * 下载核心：一台状态机。`start` 分成 `prepare`（应答之前）与 `run`（应答之后）两段，
- * `run` 一批一批地请求区间、逐片落库，队列排空时合并写盘，全部写完删除记录。
+ * `run` 一批一批地请求区间、逐片交给写入端，队列排空时由写入端收尾，全部写完删除记录。
+ * 写入端（`Sink`）按写入方式选：缓冲写盘把分片记在库里、排空时合并写盘；直接写盘把分片直接写进文件。
  *
  * 应答之前的失败直接回复错误；应答之后的一切问题只走事件，每次运行有且只有一个终态事件。
  * 运行中的任务登记在一张表里，`pause`/`cancel` 靠中止它的信号并等待它的结局。
@@ -12,24 +13,29 @@
 import { CONSTANTS, resolveRunOptions } from '../defaults.js'
 import { DownloadError, toDownloadError } from '../errors.js'
 import { isCommand, serializeError } from '../protocol.js'
-import { pendingRanges } from './ranges.js'
+import { pendingRanges, coveredSize } from './ranges.js'
 import { downloadChunk } from './chunk.js'
-import { flush, removeTargetFile } from './merge.js'
+import { flush, removeTargetFile, sizeOnDisk } from './merge.js'
+import { createChunkedSink, removePartsDirectory } from './direct-chunked.js'
 
+/** @typedef {import('../types.js').BatchResult} BatchResult */
 /** @typedef {import('../types.js').ByteRange} ByteRange */
 /** @typedef {import('../types.js').Chunk} Chunk */
 /** @typedef {import('../types.js').ChunkRecord} ChunkRecord */
+/** @typedef {import('../types.js').DirectLayout} DirectLayout */
 /** @typedef {import('../types.js').RequestMessage} RequestMessage */
 /** @typedef {import('../types.js').RunContext} RunContext */
 /** @typedef {import('../types.js').RunOptionDefaults} RunOptionDefaults */
 /** @typedef {import('../types.js').RunOptions} RunOptions */
 /** @typedef {import('../types.js').RunEntry} RunEntry */
 /** @typedef {import('../types.js').RunOutcome} RunOutcome */
+/** @typedef {import('../types.js').Sink} Sink */
 /** @typedef {import('../types.js').StartTask} StartTask */
 /** @typedef {import('../types.js').Store} Store */
 /** @typedef {import('../types.js').StoreChanges} StoreChanges */
 /** @typedef {import('../types.js').TaskInfo} TaskInfo */
 /** @typedef {import('../types.js').TaskRecord} TaskRecord */
+/** @typedef {import('../types.js').WriteMode} WriteMode */
 
 /**
  * `createCore()` 的依赖。除了 `store` 与 `post`，其余都可以省略，省略时用 Worker 全局的真实实现。
@@ -71,7 +77,7 @@ import { flush, removeTargetFile } from './merge.js'
  * @property {ByteRange[]} failedRanges 可重试的失败，放回队尾
  * @property {DownloadError | null} fatal 致命的响应错误，或本模块自己的异常
  * @property {DownloadError | null} nonRetryable 不可重试的 HTTP 状态
- * @property {DownloadError | null} aborting 分片落库失败（`ERR_STORAGE`）
+ * @property {DownloadError | null} aborting 分片落库失败（`ERR_STORAGE`），或直接写盘的写入端失败
  * @property {DownloadError | null} lastError 最后一个可重试的失败，暂停时作为原因上报
  * @property {number | null} shortest 本批被服务器截短的响应里最短的实际长度；没有截短时为 `null`
  */
@@ -92,12 +98,12 @@ import { flush, removeTargetFile } from './merge.js'
  * @typedef {object} RunState
  * @property {ByteRange[] | null} queue `null` 表示下一轮要重新规划
  * @property {DownloadError | null} lastError 最后一个可重试的失败
- * @property {number} lastProgressAt 最近一次前进的时刻。前进指有字节到达、有分片落库、合并写入了字节，
- *   或合并发现文件被截短而归零；写了 0 字节的合并不算
+ * @property {number} lastProgressAt 最近一次前进的时刻。前进指有字节到达、有分片入账、写入端提交了字节（合并写盘、
+ *   直接写盘的提交都算）、写入端重开了流，或校验与合并发现磁盘上的内容不可信而归零；写了 0 字节的合并与提交不算
  * @property {number} resetCount 进度归零的次数
  * @property {number} failedBatches 连续一个都没成功的批数，批间退避的指数
  * @property {boolean} storageRetried 「落库失败后批末合并、重新规划一次」是否已经用过
- * @property {boolean} drainMode 缺口优先：每批只调度队首的一个区间
+ * @property {boolean} drainMode 缺口优先（只有缓冲写盘会进入）：每批只调度队首的一个区间
  * @property {number | null} rangeLimit 服务器截短 Range 时记住的最短实际长度，是规划粒度的上限；不进记录
  */
 
@@ -118,6 +124,17 @@ const ERROR_TERMINAL = new Set([
   'ERR_BAD_RESPONSE',
   'ERR_SIZE_UNKNOWN',
   'ERR_INCOMPLETE',
+])
+
+/**
+ * 直接写盘的写入端在一批里失败时抛出的错误码：与落库失败同一类，中止同批其余请求、批后抛出。
+ * 写入端失败之后不再碰文件（I12），同一批里排在后面的片在 `accept()` 里以同一个错误被拒
+ */
+const DIRECT_ABORTING = new Set([
+  'ERR_WRITE_FAILED',
+  'ERR_PERMISSION_DENIED',
+  'ERR_STORAGE',
+  'ERR_FILE_CHANGED',
 ])
 
 /**
@@ -187,15 +204,24 @@ function withinBounds(record, start, end, size) {
 /** @typedef {import('../types.js').TaskDetail} TaskDetail */
 
 /**
- * 任务快照。`bufferedSize` 由分片现算，`updatedAt` 取任务记录与最后一片的较大者。
- * `withHandle` 时附带 `fileHandle` 与 `owned`，只有 Worker 内部的 `get` 命令用得到。
+ * 任务快照，四个进度的取值按写入方式来（方案 3.5 的表）。
+ * 缓冲写盘：`bufferedSize` 由分片现算，`updatedAt` 取任务记录与最后一片的较大者，`savedSize === loaded`。
+ * 直接写盘：`loaded` 是已接收范围覆盖的字节数（没有运行的时候按已提交的范围算，取值相同），
+ * `bufferedSize = loaded - mergedSize`，`savedSize` 是已提交范围覆盖的字节数，`updatedAt` 取记录上的值。
+ * `withHandle` 时附带 `fileHandle`、`owned`，以及记录上有的 `directoryHandle`、`partsName`（只有分块直写的记录有，
+ * 其余记录不带这两个键），只有 Worker 内部的 `get` 命令用得到。
  *
  * @param {TaskRecord} record
  * @param {{ withHandle?: boolean }} [options]
  * @returns {TaskDetail}
  */
 export function toTaskInfo(record, { withHandle = false } = {}) {
+  const direct = record.writeMode === 'direct'
   const chunks = record.chunks ?? []
+  const buffered = direct ? 0 : bufferedSize(chunks)
+  const loaded = direct
+    ? coveredSize(record.received ?? record.written ?? [])
+    : record.mergedSize + buffered
   const last = chunks[chunks.length - 1]
   /** @type {TaskInfo} */
   const info = {
@@ -204,17 +230,85 @@ export function toTaskInfo(record, { withHandle = false } = {}) {
     fileSize: record.fileSize,
     chunkSize: record.chunkSize,
     mergedSize: record.mergedSize,
-    bufferedSize: bufferedSize(chunks),
-    loaded: record.mergedSize + bufferedSize(chunks),
+    bufferedSize: direct ? loaded - record.mergedSize : buffered,
+    loaded,
+    savedSize: direct ? coveredSize(record.written ?? []) : loaded,
+    writeMode: record.writeMode ?? 'buffered',
+    directLayout: record.directLayout ?? null,
+    assembled: record.assembled === true,
     createdAt: record.createdAt,
-    updatedAt: last
-      ? Math.max(record.updatedAt, last.updatedAt)
-      : record.updatedAt,
+    updatedAt:
+      direct || !last
+        ? record.updatedAt
+        : Math.max(record.updatedAt, last.updatedAt),
   }
   if (withHandle) {
-    return { ...info, fileHandle: record.fileHandle, owned: record.owned }
+    return {
+      ...info,
+      fileHandle: record.fileHandle,
+      owned: record.owned,
+      ...(record.directoryHandle !== undefined
+        ? { directoryHandle: record.directoryHandle }
+        : {}),
+      ...(record.partsName !== undefined
+        ? { partsName: record.partsName }
+        : {}),
+    }
   }
   return info
+}
+
+/**
+ * 直接写盘的记录是否完好、可以接着写：落盘机制是两种之一，分块直写带着目录句柄与分块目录名，
+ * 已提交的范围是非负的闭区间、按 `start` 升序、两两不重叠（不变量 I2），`fileSize` 已知时不超出文件。
+ *
+ * @param {TaskRecord} record
+ * @returns {boolean}
+ */
+function directRecordIntact(record) {
+  const { written, directLayout } = record
+  if (directLayout !== 'chunked' && directLayout !== 'single-file') {
+    return false
+  }
+  if (
+    directLayout === 'chunked' &&
+    !(record.directoryHandle && record.partsName)
+  ) {
+    return false
+  }
+  if (!Array.isArray(written)) return false
+  let previousEnd = -1
+  for (const piece of written) {
+    if (piece === null || typeof piece !== 'object') return false
+    const { start, end } = piece
+    if (
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      start < 0 ||
+      end < start ||
+      (record.fileSize !== null && end > record.fileSize - 1)
+    ) {
+      return false
+    }
+    if (start <= previousEnd) return false
+    previousEnd = end
+  }
+  return true
+}
+
+/**
+ * 目标文件在磁盘上的大小是否仍等于记录的 `fileSize`。读不到（授权失效、文件句柄失效）或文件已经不在了，
+ * 都按不满足算：`list` 据此判断一条范围齐了的记录是不是残留。
+ *
+ * @param {TaskRecord} record
+ * @returns {Promise<boolean>}
+ */
+async function sizeMatches(record) {
+  try {
+    return (await sizeOnDisk(record.fileHandle)) === record.fileSize
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -222,7 +316,7 @@ export function toTaskInfo(record, { withHandle = false } = {}) {
  * 任何失败都直接回复给使用方（`ERR_INVALID_TASK` 或 `ERR_STORAGE`）。
  *
  * 续传不能改分片大小：一致性比较只看使用方传入的原始 `task.chunkSize`，不拿填过默认值的值去比。
- * 通过之后一律用 `record.chunkSize` 规划。
+ * 通过之后一律用 `record.chunkSize` 规划。续传也不能改写入方式：`task.writeMode` 给了就必须与记录一致。
  *
  * @param {Store} store
  * @param {StartTask} task
@@ -259,6 +353,34 @@ export async function prepare(store, task, { defaults, now }) {
         'A new task needs fileName and fileHandle',
       )
     }
+    // 写入方式由管理器定好，这里只是防御：直接写盘要指明落盘机制，分块直写要带目录句柄与分块目录名
+    const mode = /** @type {WriteMode} */ (task.writeMode ?? 'buffered')
+    if (mode !== 'buffered' && mode !== 'direct') {
+      throw new DownloadError(
+        'ERR_INVALID_TASK',
+        `writeMode must be 'direct' or 'buffered', got ${JSON.stringify(mode) ?? 'undefined'}`,
+      )
+    }
+    /** @type {DirectLayout | null} */
+    let directLayout = null
+    if (mode === 'direct') {
+      directLayout = /** @type {DirectLayout} */ (task.directLayout)
+      if (directLayout !== 'chunked' && directLayout !== 'single-file') {
+        throw new DownloadError(
+          'ERR_INVALID_TASK',
+          `A direct task needs directLayout to be 'chunked' or 'single-file', got ${JSON.stringify(directLayout) ?? 'undefined'}`,
+        )
+      }
+      if (
+        directLayout === 'chunked' &&
+        !(task.directoryHandle && task.partsName)
+      ) {
+        throw new DownloadError(
+          'ERR_INVALID_TASK',
+          'A chunked direct task needs directoryHandle and partsName',
+        )
+      }
+    }
     const at = now()
     /** @type {TaskRecord} */
     const record = {
@@ -273,7 +395,19 @@ export async function prepare(store, task, { defaults, now }) {
       mergedSize: 0,
       createdAt: at,
       updatedAt: at,
-      chunks: [],
+      writeMode: mode,
+      directLayout,
+      written: [],
+      // 分片只有缓冲写盘的记录有；目录句柄与分块目录名只有分块直写的记录有。不写值为 undefined 的键
+      ...(mode === 'buffered' ? { chunks: [] } : {}),
+      ...(directLayout === 'chunked'
+        ? {
+            directoryHandle: /** @type {FileSystemDirectoryHandle} */ (
+              task.directoryHandle
+            ),
+            partsName: /** @type {string} */ (task.partsName),
+          }
+        : {}),
     }
     await store.apply({ putTask: record })
     return { record, resumed: false, reset: false, runOptions }
@@ -285,21 +419,52 @@ export async function prepare(store, task, { defaults, now }) {
       `chunkSize cannot change when resuming: the record uses ${stored.chunkSize}, got ${task.chunkSize}`,
     )
   }
+  const storedMode = stored.writeMode ?? 'buffered'
+  if (task.writeMode != null && task.writeMode !== storedMode) {
+    throw new DownloadError(
+      'ERR_INVALID_TASK',
+      `writeMode cannot change when resuming: the record uses ${storedMode}, got ${task.writeMode}`,
+    )
+  }
+  // 0.1.0 留下的记录没有写入方式的这几个键：在内存里补齐，缺哪个补哪个；库里的记录不动
+  /** @type {TaskRecord} */
+  const loaded = {
+    writeMode: 'buffered',
+    directLayout: null,
+    written: [],
+    ...stored,
+  }
 
   // 载入即校验：不带着坏记录运行
-  const chunks = await store.getChunks(task.id)
-  let previousEnd = stored.mergedSize - 1
-  for (const chunk of chunks) {
-    if (
-      !withinBounds(stored, chunk.start, chunk.end, chunk.blob.size) ||
-      chunk.start <= previousEnd
-    ) {
+  if (loaded.writeMode === 'direct') {
+    if (!directRecordIntact(loaded)) {
       throw new DownloadError(
         'ERR_STORAGE',
-        `The stored chunks of task ${task.id} violate the invariants and cannot be resumed`,
+        `The record of task ${task.id} violates the invariants and cannot be resumed`,
       )
     }
-    previousEnd = chunk.end
+  } else {
+    if (loaded.writeMode !== 'buffered') {
+      throw new DownloadError(
+        'ERR_STORAGE',
+        `The record of task ${task.id} has an unknown writeMode and cannot be resumed`,
+      )
+    }
+    const chunks = await store.getChunks(task.id)
+    let previousEnd = loaded.mergedSize - 1
+    for (const chunk of chunks) {
+      if (
+        !withinBounds(loaded, chunk.start, chunk.end, chunk.blob.size) ||
+        chunk.start <= previousEnd
+      ) {
+        throw new DownloadError(
+          'ERR_STORAGE',
+          `The stored chunks of task ${task.id} violate the invariants and cannot be resumed`,
+        )
+      }
+      previousEnd = chunk.end
+    }
+    loaded.chunks = chunks
   }
 
   let reset = false
@@ -314,15 +479,17 @@ export async function prepare(store, task, { defaults, now }) {
     stored.fileSize != null &&
     task.fileSize !== stored.fileSize
   ) {
-    // 文件被重新生成了：进度全部作废，`owned` 不变
+    // 文件被重新生成了：进度全部作废，`owned` 不变。磁盘上的旧内容不用管，会被重写或重新拼接
     reset = true
     changes.fileSize = task.fileSize
     changes.mergedSize = 0
-    changes.chunks = []
     changes.updatedAt = now()
+    // 缓冲写盘清分片，直接写盘清已提交的范围
+    if (loaded.writeMode === 'direct') changes.written = []
+    else changes.chunks = []
   }
   /** @type {TaskRecord} */
-  let record = { ...stored, chunks }
+  let record = loaded
   if (Object.keys(changes).length > 0) {
     record = { ...record, ...changes }
     await store.apply(
@@ -340,16 +507,16 @@ export async function prepare(store, task, { defaults, now }) {
 }
 
 /**
- * 新分片在 `record.chunks` 里的下标：第一片 `start` 不小于它的位置。
+ * 新分片在「已覆盖的范围」里的下标：第一段 `start` 不小于它的位置。
+ * `covered` 是升序、互不相交的列表：缓冲写盘是 `record.chunks`，直接写盘是 `record.received`。
  *
- * @param {TaskRecord} record
+ * @param {readonly { start: number }[]} covered
  * @param {number} start
  * @returns {number}
  */
-function insertionIndex(record, start) {
-  const chunks = record.chunks ?? []
+function insertionIndex(covered, start) {
   let index = 0
-  while (index < chunks.length && chunks[index].start < start) index++
+  while (index < covered.length && covered[index].start < start) index++
   return index
 }
 
@@ -374,12 +541,13 @@ const commitQueue = new WeakMap()
  * @param {TaskRecord} record
  * @param {Chunk} chunk
  * @param {() => number} now
+ * @param {Sink} [sink] 直接写盘的记录必须有：分片经它的 `accept` 写进文件。缓冲写盘不需要
  * @returns {Promise<void>}
- * @throws {DownloadError} 分片不合规抛 `ERR_BAD_RESPONSE`（致命，不落库）；落库失败抛 `ERR_STORAGE`（内存不变）
+ * @throws {DownloadError} 分片不合规抛 `ERR_BAD_RESPONSE`（致命，不落库）；落库或写入失败抛 `ERR_STORAGE` 等（内存不变）
  */
-export function acceptChunk(store, record, chunk, now) {
+export function acceptChunk(store, record, chunk, now, sink) {
   const queued = (commitQueue.get(record) ?? Promise.resolve()).then(() =>
-    persistChunk(store, record, chunk, now),
+    persistChunk(store, record, chunk, now, sink),
   )
   commitQueue.set(
     record,
@@ -392,19 +560,26 @@ export function acceptChunk(store, record, chunk, now) {
 }
 
 /**
- * 一片分片的入账本身，不与同记录的其它入账并发。
+ * 一片分片的入账本身，不与同记录的其它入账并发。不变量校验与「首个响应确定文件大小」两种写入方式共用，
+ * 只有持久化那一步分叉。
  *
  * @param {Store} store
  * @param {TaskRecord} record
  * @param {Chunk} chunk
  * @param {() => number} now
+ * @param {Sink} [sink]
  * @returns {Promise<void>}
  * @throws {DownloadError}
  */
-async function persistChunk(store, record, chunk, now) {
+async function persistChunk(store, record, chunk, now, sink) {
   const { start, end, blob, total } = chunk
   const probing = record.fileSize === null
   const empty = blob.size === 0
+  const direct = record.writeMode === 'direct'
+  // 已覆盖的范围：缓冲写盘是已缓冲的分片，直接写盘是已接收的范围（含写进了流还没提交的那部分）
+  const covered = direct
+    ? (record.received ?? record.written ?? [])
+    : (record.chunks ?? [])
   const bad = (/** @type {string} */ detail) =>
     new DownloadError(
       'ERR_BAD_RESPONSE',
@@ -413,8 +588,8 @@ async function persistChunk(store, record, chunk, now) {
 
   /** @type {ChunkRecord} */
   const inserted = { start, end, blob, updatedAt: now() }
-  // 新分片在 `record.chunks` 里的下标：第一片 `start` 不小于它的位置
-  const index = empty ? 0 : insertionIndex(record, start)
+  // 新分片在已覆盖范围里的下标：第一片 `start` 不小于它的位置
+  const index = empty ? 0 : insertionIndex(covered, start)
   if (empty) {
     if (!probing || total !== 0 || start !== 0 || end !== -1) {
       throw bad('is empty, but the file is not known to be empty')
@@ -422,15 +597,36 @@ async function persistChunk(store, record, chunk, now) {
   } else if (!withinBounds(record, start, end, blob.size)) {
     throw bad('is out of range')
   } else {
-    // 分片按 start 升序、两两不重叠：它必须落在相邻两片之间的空隙里
-    const before = record.chunks?.[index - 1]
-    const after = record.chunks?.[index]
+    // 已覆盖的范围按 start 升序、两两不重叠（不变量 I2）：新片必须落在相邻两段之间的空隙里
+    const before = covered[index - 1]
+    const after = covered[index]
     if ((before && before.end >= start) || (after && after.start <= end)) {
       throw bad('overlaps a chunk that is already buffered')
     }
   }
   if (probing && !(Number.isSafeInteger(total) && total >= 0)) {
     throw bad(`reports an invalid file size of ${total}`)
+  }
+
+  if (direct) {
+    // 直接写盘：探测那一片先落库确定下来的 fileSize，再把分片交给写入端（它按 fileSize 划窗口）。
+    // 空文件的探测片没有内容可写，到不了写入端
+    if (probing) {
+      /** @type {TaskRecord} */
+      const next = { ...record, fileSize: total, updatedAt: now() }
+      await store.apply({ putTask: next })
+      Object.assign(record, next)
+    }
+    if (empty) return
+    if (!sink?.accept) {
+      // 没有写入端就入账，范围记不进 received：这一片会被静默丢掉。这是调用方的错，不是任务的终态
+      throw new DownloadError(
+        'ERR_WORKER',
+        `Task ${record.id} writes directly and needs a sink to accept its chunks`,
+      )
+    }
+    await sink.accept(chunk)
+    return
   }
 
   // 构造新值 → 落库 → 写回内存。落库失败时内存里的记录原样不动
@@ -491,10 +687,10 @@ function startWatchdog(ctx, state, stall) {
 }
 
 /**
- * 一批区间并发请求，逐片落库。
+ * 一批区间并发请求，逐片入账：缓冲写盘落库，直接写盘经写入端写进文件。
  *
- * 同批的请求共用一个 `batchAbort`：致命的响应错误和落库失败会把同批其余请求一并中止；
- * 不可重试的 HTTP 状态不中止它们，让已经下载中的分片下完并落库，进度不丢。
+ * 同批的请求共用一个 `batchAbort`：致命的响应错误、落库失败和写入端的失败会把同批其余请求一并中止；
+ * 不可重试的 HTTP 状态不中止它们，让已经下载中的分片下完并入账，进度不丢。
  *
  * 每接受一片都和请求的范围比一下：服务器在文件范围之内少给了，就是它把单次 Range 截短了，
  * 记下实际给到的长度（一批里取最小值），由 `run` 批后按它重新规划。
@@ -506,10 +702,11 @@ function startWatchdog(ctx, state, stall) {
  * @param {RunState} state
  * @param {(type: string, extra: Record<string, unknown>) => void} emit
  * @param {AbortController} stall 看门狗中止这次运行用的控制器
+ * @param {Sink} sink
  * @returns {Promise<BatchOutcome>}
  * @throws {PostingError} 事件发不出去：不让它混进任何一类结局，由 `run` 按状态机失控处理
  */
-async function runBatch(record, batch, ctx, signal, state, emit, stall) {
+async function runBatch(record, batch, ctx, signal, state, emit, stall, sink) {
   const batchAbort = new AbortController()
   /** @type {BatchOutcome} */
   const outcome = {
@@ -546,7 +743,7 @@ async function runBatch(record, batch, ctx, signal, state, emit, stall) {
             setTimer: ctx.setTimer,
             clearTimer: ctx.clearTimer,
           })
-          await acceptChunk(ctx.store, record, chunk, ctx.now)
+          await acceptChunk(ctx.store, record, chunk, ctx.now, sink)
           // 文件末尾的分片、整个文件就是一片的探测响应，`end` 恰好等于这个界，不算截短
           if (chunk.end < Math.min(range.end, chunk.total - 1)) {
             outcome.shortest = Math.min(
@@ -562,7 +759,7 @@ async function runBatch(record, batch, ctx, signal, state, emit, stall) {
             batchAbort.abort()
             throw error
           }
-          // pause / cancel / stall，或同批别的请求遇到了致命错误、存储失败：这一片的结局不再重要
+          // pause / cancel / stall，或同批别的请求遇到了致命错误、存储失败、写入失败：这一片的结局不再重要
           if (signal.aborted || batchAbort.signal.aborted) return
           if (!(error instanceof DownloadError)) {
             // 本模块自己的异常：当作致命，不让它带着坏状态继续跑
@@ -573,7 +770,11 @@ async function runBatch(record, batch, ctx, signal, state, emit, stall) {
             batchAbort.abort()
           } else if (error.code === 'ERR_HTTP') {
             outcome.nonRetryable ??= error
-          } else if (error.code === 'ERR_STORAGE') {
+          } else if (
+            error.code === 'ERR_STORAGE' ||
+            (record.writeMode === 'direct' && DIRECT_ABORTING.has(error.code))
+          ) {
+            // 落库失败，或直接写盘的写入端失败：批后处理
             outcome.aborting ??= error
             batchAbort.abort()
           } else {
@@ -593,22 +794,26 @@ async function runBatch(record, batch, ctx, signal, state, emit, stall) {
 }
 
 /**
- * 文件已经完整：删掉任务记录和分片记录，返回 `completed` 的结局。
+ * 文件已经完整：返回 `completed` 的结局，删掉任务记录和分片记录。
+ * `keepRecord` 为真时不删记录：分块直写的分块目录没删干净，那条记录带着 `assembled: true`，留给 `list` 重试。
  * 删记录失败不改变结果——文件是完整的；残留的记录下次 `list` 时会被清掉。
  *
  * @param {TaskRecord} record
  * @param {RunContext} ctx
+ * @param {{ keepRecord?: boolean }} [options]
  * @returns {Promise<Ending>}
  */
-async function complete(record, ctx) {
+async function complete(record, ctx, { keepRecord = false } = {}) {
   const task = toTaskInfo(record)
-  try {
-    await ctx.store.apply({
-      deleteTaskId: record.id,
-      deleteChunksOf: record.id,
-    })
-  } catch {
-    // 见上
+  if (!keepRecord) {
+    try {
+      await ctx.store.apply({
+        deleteTaskId: record.id,
+        deleteChunksOf: record.id,
+      })
+    } catch {
+      // 见上
+    }
   }
   return { kind: 'completed', task }
 }
@@ -621,9 +826,10 @@ async function complete(record, ctx) {
  * @param {TaskRecord} record
  * @param {RunContext} ctx
  * @param {RunState} state
+ * @param {Sink} sink
  * @returns {Promise<Ending>}
  */
-async function classify(error, record, ctx, state) {
+async function classify(error, record, ctx, state, sink) {
   if (error === 'pause') {
     return { kind: 'paused', reason: 'user', task: toTaskInfo(record) }
   }
@@ -640,16 +846,21 @@ async function classify(error, record, ctx, state) {
     // 文件被重新生成了：把记录重置成新的大小再暂停。重置落库失败不升级错误码——
     // 仍按 ERR_SIZE_MISMATCH 上报，下次 resume 会再次走到重置
     try {
-      /** @type {TaskRecord} */
-      const reset = {
-        ...record,
-        fileSize: mapped.actualSize,
-        mergedSize: 0,
-        chunks: [],
-        updatedAt: ctx.now(),
+      if (record.writeMode === 'direct') {
+        // 经写入端：先中止并等待打开的流、丢弃未提交的段，再落库，成功之后才改内存里的记录
+        await sink.reset(mapped.actualSize)
+      } else {
+        /** @type {TaskRecord} */
+        const reset = {
+          ...record,
+          fileSize: mapped.actualSize,
+          mergedSize: 0,
+          chunks: [],
+          updatedAt: ctx.now(),
+        }
+        await ctx.store.apply({ putTask: reset, deleteChunksOf: record.id })
+        Object.assign(record, reset)
       }
-      await ctx.store.apply({ putTask: reset, deleteChunksOf: record.id })
-      Object.assign(record, reset)
     } catch {
       // 见上
     }
@@ -692,7 +903,7 @@ function announce(ending, emit) {
 }
 
 /**
- * 跑完一次运行：规划 → 一批一批地请求并落库 → 队列排空时合并写盘 → 写满后删记录。
+ * 跑完一次运行：规划 → 一批一批地请求并入账 → 队列排空时由写入端收尾 → 写满后删记录。
  *
  * 正常情况下永不 reject，所有结束方式都映射成一个终态。只有连事件都发不出去时才 reject，
  * reject 的是 `ctx.emit` 抛出的原始错误：那是状态机失控，由入口按崩溃处理。
@@ -719,6 +930,8 @@ export async function run(record, ctx, signal) {
  * 「不改请求方式就能扛过去」的失败各有有界的出路，任务不会无限打转：可重试的失败放回队尾，
  * 受停滞预算约束；落库失败批末合并后重新规划，只做一次；进度归零受 `MAX_RESETS` 约束。
  *
+ * 状态机只认写入端的七个钩子：进度事件一律在这里按钩子的返回值发，写入端自己不发。
+ *
  * @param {TaskRecord} record
  * @param {RunContext} ctx
  * @param {AbortSignal} signal
@@ -740,9 +953,6 @@ async function drive(record, ctx, signal) {
       throw new PostingError(error)
     }
   }
-  // 初始快照在 try 之外：连它都发不出去，就是状态机失控
-  emit('progress', { task: toTaskInfo(record) })
-
   /** @type {RunState} */
   const state = {
     queue: null,
@@ -754,22 +964,13 @@ async function drive(record, ctx, signal) {
     drainMode: false,
     rangeLimit: null,
   }
+  // 选端在 try 之外：归零计数在 state 里，open() 丢了范围要记一次。createSink() 自己不抛
+  const sink = createSink(record, ctx)
   /** 规划粒度：服务器截短过 Range 时不超过记住的最短实际长度 */
   const planSize = () =>
     state.rangeLimit === null
       ? ctx.chunkSize
       : Math.min(ctx.chunkSize, state.rangeLimit)
-  /** 合并写盘，之后发一次进度；写入了字节、或发现文件被截短而归零，都算前进 */
-  const merge = async (/** @type {boolean} */ force) => {
-    const result = await flush(record, {
-      force,
-      store: ctx.store,
-      now: ctx.now,
-    })
-    emit('progress', { task: toTaskInfo(record) })
-    if (result.written > 0 || result.reset) state.lastProgressAt = ctx.now()
-    return result
-  }
   /** 记一次归零：一次运行内最多 `MAX_RESETS` 次，再多说明有外部进程在持续改这个文件。归零后队列重新规划 */
   const noteReset = () => {
     state.resetCount++
@@ -778,9 +979,22 @@ async function drive(record, ctx, signal) {
     }
     state.queue = null
   }
+  /** 写入端提交之后：按需发进度；写入了字节、或磁盘文件不可信而归零，都算前进；归零记一次 */
+  const noteCommit = (/** @type {BatchResult} */ after) => {
+    if (after.progress) emit('progress', { task: toTaskInfo(record) })
+    if (after.committed > 0 || after.reset) state.lastProgressAt = ctx.now()
+    if (after.reset) noteReset()
+  }
+  /** `finalize()` 以 `'done-leftover'` 结束时为真：记录留给 `list` 重试删分块目录 */
+  let keepRecord = false
   /** @type {Ending} */
   let ending
   try {
+    // 开头：先让写入端校验磁盘上的内容，丢了范围记一次归零；初始进度在它之后
+    if ((await sink.open()) > 0) noteReset()
+    // 初始快照发不出去，就是状态机失控
+    emit('progress', { task: toTaskInfo(record) })
+
     for (;;) {
       // ①
       if (active.aborted) throw active.reason
@@ -797,6 +1011,11 @@ async function drive(record, ctx, signal) {
         if (stalledFor(ctx, state)) {
           throw state.lastError ?? new DownloadError('ERR_CHUNK_FAILED')
         }
+        // 写入端的开批前准备。只有单文件直写有实现：重开流要把文件里已有的内容复制一遍，算一次前进。
+        // 预算检查仍在它之前，缓冲写盘与分块直写的 `beforeBatch()` 是空操作，批间退避与开批前检查不变
+        if (await sink.beforeBatch()) state.lastProgressAt = ctx.now()
+        // 重开本身不看信号，做到了再停：已中止就不开批，直接进入收尾
+        if (active.aborted) throw active.reason
         const batch = state.queue.splice(0, state.drainMode ? 1 : ctx.parallel)
         const outcome = await runBatch(
           record,
@@ -806,20 +1025,34 @@ async function drive(record, ctx, signal) {
           state,
           emit,
           stall,
+          sink,
         )
-        // 批后处理的顺序：用户意图最先，其次致命错误，再次不可重试的 HTTP 状态，
-        // 最后才是看门狗的 `'stall'`
+        // 批后处理的顺序：用户意图最先，其次致命错误，再次不可重试的 HTTP 状态，然后是写入端在这次运行里的
+        // 失败（不让看门狗的错误盖掉真实的写入错误），最后才是看门狗的 `'stall'`
         if (active.aborted && active.reason !== 'stall') throw active.reason
         if (outcome.fatal) throw outcome.fatal
         if (outcome.nonRetryable) throw outcome.nonRetryable
+        if (sink.failure) throw sink.failure
         if (active.aborted) throw active.reason
         if (outcome.aborting) {
+          // 直接写盘没有东西可腾：直接抛出，续传时没提交的范围会重新规划
+          if (record.writeMode === 'direct') throw outcome.aborting
           // 落库失败不在批内重试，也不放回队尾：批末先把已缓冲的分片写进文件腾出空间，
           // 再把队列置空，下一轮由 ② 重新规划，找回刚才落库失败的和被中止的区间。只做一次，再失败说明存储确实不可用
           if (state.storageRetried) throw outcome.aborting
           state.storageRetried = true
-          const result = await merge(true)
-          if (result.reset) noteReset()
+          const flushed = await flush(record, {
+            force: true,
+            store: ctx.store,
+            now: ctx.now,
+          })
+          noteCommit({
+            committed: flushed.written,
+            reset: flushed.reset,
+            progress: true,
+            done: false,
+            drain: false,
+          })
           state.queue = null
           state.drainMode = false
           continue
@@ -841,20 +1074,13 @@ async function drive(record, ctx, signal) {
           // 可重试的失败放回队尾，继续参与后续批次
           state.queue.push(...outcome.failedRanges)
         }
-        // 阈值检查在每批结束后做
-        if (bufferedSize(record.chunks ?? []) >= ctx.mergeThresholdBytes) {
-          const result = await merge(false)
-          if (result.reset) noteReset()
-          // 阈值合并恰好写满：直接完成
-          if (record.mergedSize === record.fileSize) break
-          // 写了 0 字节而缓冲里仍有分片：靠前的缺口持续失败，其余区间越下越多。进入缺口优先，
-          // 队列按当前覆盖重排，队首就是缺口；写了 0 字节的合并不算前进，预算照常流逝
-          state.drainMode =
-            result.written === 0 && (record.chunks?.length ?? 0) > 0
-          if (state.drainMode) state.queue = pendingRanges(record, planSize())
-        } else {
-          state.drainMode = false
-        }
+        // 每批结束后交给写入端：缓冲写盘按阈值合并写盘（恰好写满就结束；写了 0 字节而缓冲里仍有分片
+        // 时进入缺口优先，靠前的缺口持续失败，其余区间越下越多），直接写盘把堆在没写满的窗口里的段提交
+        const after = await sink.afterBatch()
+        noteCommit(after)
+        if (after.done) break
+        state.drainMode = after.drain
+        if (after.drain) state.queue = pendingRanges(record, planSize())
         if (state.failedBatches > 0) {
           // 批间退避：指数增长，单次既不超过 RETRY_BACKOFF_CAP_MS，也不超过预算剩余
           const backoff = Math.min(
@@ -880,29 +1106,163 @@ async function drive(record, ctx, signal) {
         state.queue = pending
         continue
       }
-      // 已全部写入，不再碰文件
-      if (record.mergedSize === record.fileSize && record.fileSize > 0) break
-      // 收尾；0 字节文件在这里被创建
-      const result = await merge(true)
-      if (result.reset) {
-        // 磁盘文件不可信，进度已归零：重新规划，把 `[0, 旧 mergedSize)` 补回来
+      // 收尾：缓冲写盘是合并写盘（0 字节文件在这里被创建），直接写盘是校验再拼接
+      const result = await sink.finalize(active)
+      if (result.progress) emit('progress', { task: toTaskInfo(record) })
+      if (result.committed > 0 || result.outcome === 'refill') {
+        state.lastProgressAt = ctx.now()
+      }
+      if (result.outcome === 'refill') {
+        // 校验时丢了范围（缓冲写盘是磁盘文件不可信、进度已归零）：重新规划，把缺的补回来
         noteReset()
         continue
       }
-      if (record.mergedSize === record.fileSize) break
-      throw new DownloadError(
-        'ERR_INCOMPLETE',
-        `Only ${record.mergedSize} of ${record.fileSize} bytes could be written`,
-      )
+      if (result.outcome === 'done-leftover') keepRecord = true
+      if (result.outcome === 'incomplete') {
+        throw new DownloadError(
+          'ERR_INCOMPLETE',
+          `Only ${record.mergedSize} of ${record.fileSize} bytes could be written`,
+        )
+      }
+      break
     }
-    ending = await complete(record, ctx)
+    ending = await complete(record, ctx, { keepRecord })
   } catch (error) {
-    // 发事件失败不是这个任务的终态，原样交给 run
-    if (error instanceof PostingError) throw error
-    ending = await classify(error, record, ctx, state)
+    // 发事件失败不是这个任务的终态，原样交给 run；写入端只收掉打开的流，不落库
+    if (error instanceof PostingError) {
+      try {
+        await sink.settle('cancelled')
+      } catch {
+        // 写入端的收尾出了错也不改变「状态机失控」这个结论
+      }
+      throw error
+    }
+    ending = await classify(error, record, ctx, state, sink)
+  }
+  // 结束时：`completed` 的收尾已经在 finalize() 里做完，其余结局让写入端提交、作废或中止流。
+  // 用户原因的 paused 而写入端返回了错误，改成带错误的 paused；返回值在其余结局被忽略
+  if (ending.kind !== 'completed') {
+    const failure = await sink.settle(ending.kind)
+    if (ending.kind === 'paused' && ending.reason === 'user' && failure) {
+      ending = {
+        kind: 'paused',
+        reason: 'error',
+        error: failure,
+        task: ending.task,
+      }
+    }
+    // settle 提交了多少，快照里就体现多少（`classify()` 取的那一次早于它）；pause() 的应答用的是同一个快照
+    if (ending.kind === 'paused' || ending.kind === 'error') {
+      ending.task = toTaskInfo(record)
+    }
   }
   // 终态事件在 try 之外发：发不出去就让 run reject
   return announce(ending, emit)
+}
+
+/**
+ * 按写入方式与落盘机制选写入端：直接写盘按 `record.directLayout` 选分块直写或单文件直写，其余是缓冲写盘。
+ * 自己不抛：它在 `drive()` 的 `try` 之外，抛出去会以原始异常逃出 `drive()`，不走终态映射。
+ *
+ * @param {TaskRecord} record `prepare()` 校验过
+ * @param {RunContext} ctx
+ * @returns {Sink}
+ */
+function createSink(record, ctx) {
+  if (record.writeMode !== 'direct') return createBufferedSink(record, ctx)
+  if (record.directLayout === 'chunked') return createChunkedSink(record, ctx)
+  return createSingleFilePlaceholder()
+}
+
+/**
+ * 缓冲写盘的写入端：第一期 `drive()` 里内联的「阈值检查 → 合并写盘 → 写满就结束 → 缺口优先」与收尾合并，
+ * 原样包成钩子，语句与事件顺序逐条对应。入账仍在 `persistChunk()` 里，所以没有 `accept`。
+ *
+ * @param {TaskRecord} record
+ * @param {RunContext} ctx
+ * @returns {Sink}
+ */
+function createBufferedSink(record, ctx) {
+  /** 合并写盘 */
+  const merge = (/** @type {boolean} */ force) =>
+    flush(record, { force, store: ctx.store, now: ctx.now })
+  return {
+    open: async () => 0,
+    beforeBatch: async () => false,
+    async afterBatch() {
+      // 阈值检查在每批结束后做
+      if (bufferedSize(record.chunks ?? []) < ctx.mergeThresholdBytes) {
+        return {
+          committed: 0,
+          reset: false,
+          progress: false,
+          done: false,
+          drain: false,
+        }
+      }
+      const result = await merge(false)
+      return {
+        committed: result.written,
+        reset: result.reset,
+        progress: true,
+        // 阈值合并恰好写满
+        done: record.mergedSize === record.fileSize,
+        // 写了 0 字节而缓冲里仍有分片：进入缺口优先
+        drain: result.written === 0 && (record.chunks?.length ?? 0) > 0,
+      }
+    },
+    async finalize() {
+      // 已全部写入，不再碰文件
+      if (record.mergedSize === record.fileSize && record.fileSize > 0) {
+        return { outcome: 'done', committed: 0, progress: false }
+      }
+      // 收尾；0 字节文件在这里被创建
+      const result = await merge(true)
+      /** @type {'refill' | 'done' | 'incomplete'} */
+      const outcome = result.reset
+        ? 'refill'
+        : record.mergedSize === record.fileSize
+          ? 'done'
+          : 'incomplete'
+      return { outcome, committed: result.written, progress: true }
+    },
+    settle: async () => null,
+    // `classify()` 对缓冲写盘走第一期那段重置代码，不会调到这里
+    reset: async () => {},
+    failure: null,
+  }
+}
+
+/**
+ * TEMP(first batch)：单文件直写的写入端到 T8 才有（`createSingleFileSink`），而 `prepare()` 已经接受
+ * `'single-file'`。这里给一个占位：`open()` 以 `ERR_STORAGE` 拒绝，运行在 `drive()` 的开头就以 `paused` 结束，
+ * 记录原样留着（使用方看到的是「记录暂不可用」）；`settle()` 返回 `null`，其余钩子不会被调到。
+ *
+ * @returns {Sink}
+ */
+function createSingleFilePlaceholder() {
+  /** 不会被调到的五个钩子：调到了说明状态机走过了 `open()` */
+  const unreachable = async () => {
+    throw new DownloadError(
+      'ERR_WORKER',
+      'The placeholder sink for single-file direct writing was driven past open()',
+    )
+  }
+  return {
+    open: async () => {
+      throw new DownloadError(
+        'ERR_STORAGE',
+        'single-file direct writing is not available yet',
+      )
+    },
+    beforeBatch: unreachable,
+    accept: unreachable,
+    afterBatch: unreachable,
+    finalize: unreachable,
+    settle: async () => null,
+    reset: unreachable,
+    failure: null,
+  }
 }
 
 /**
@@ -1050,6 +1410,11 @@ export function createCore(deps) {
    * 清理一个任务：按需删文件，删记录，发 `cancelled` 事件，回复。两条取消路径共用。
    * 删文件失败不阻塞取消；删记录失败则回复 `ERR_STORAGE`，记录仍在，可以重试。
    *
+   * `removeFile` 只管目标文件，`fileRemoved` 的含义不变（「目标文件是否真的删掉了」，`removeFile` 为假时恒为 `false`）。
+   * 分块直写的记录另有分块目录：它是本库的内部产物，记录一删就没人认得它，所以不论 `removeFile` 真假都删，
+   * 只有主线程拿不到目录权限时才传 `removeParts: false`。删不删得干净另报一个 `partsRemoved`，
+   * 只有分块直写的记录带它。
+   *
    * `interrupted` 是这次清理所了结的那次运行，也就是一次「运行真的以取消结束」后面的清理。那种运行自己不发终态事件，
    * 指望这里的 `cancelled`；清理落库失败、`cancelled` 发不出来时补发一个 `paused`（`reason: 'error'`，
    * `error` 就是落库的错误），这次运行才有且只有一个终态事件。任务没在运行、或运行从未开始的时候
@@ -1064,10 +1429,17 @@ export function createCore(deps) {
    * 不带 `task`，由 manager 用它记住的最近一次快照补上。
    *
    * @param {string} id
-   * @param {{ removeFile: boolean, release: (() => void) | null, reply: (result: unknown) => void, interrupted?: RunEntry | null }} options
+   * @param {{ removeFile: boolean, removeParts: boolean, release: (() => void) | null, reply: (result: unknown) => void, interrupted?: RunEntry | null }} options
+   *   `removeParts` 只对分块直写的记录有用
    */
   async function cleanup(id, options) {
-    const { removeFile, release, reply, interrupted = null } = options
+    const {
+      removeFile,
+      removeParts,
+      release,
+      reply,
+      interrupted = null,
+    } = options
     try {
       /** @type {TaskRecord | undefined} */
       let record
@@ -1087,6 +1459,15 @@ export function createCore(deps) {
       const fileRemoved = removeFile
         ? await removeTargetFile(record.fileHandle)
         : false
+      const chunked = record.directLayout === 'chunked'
+      // 删分块目录是尽力而为，不算错：删不掉目录留着，报告「没删干净」
+      const partsRemoved =
+        chunked && removeParts
+          ? await removePartsDirectory(
+              /** @type {FileSystemDirectoryHandle} */ (record.directoryHandle),
+              /** @type {string} */ (record.partsName),
+            )
+          : false
       try {
         await store.apply({ deleteTaskId: id, deleteChunksOf: id })
       } catch (error) {
@@ -1100,8 +1481,10 @@ export function createCore(deps) {
         }
         throw error
       }
-      post({ type: 'cancelled', id, fileRemoved })
-      reply({ fileRemoved })
+      // 缓冲写盘与单文件直写的任务没有分块目录，应答与事件里不带 partsRemoved
+      const result = chunked ? { fileRemoved, partsRemoved } : { fileRemoved }
+      post({ type: 'cancelled', id, ...result })
+      reply(result)
     } finally {
       release?.()
     }
@@ -1278,6 +1661,8 @@ export function createCore(deps) {
     async cancel({ message, reply }) {
       const id = idOf(message)
       const removeFile = message.removeFile === true
+      // 分块直写的记录缺省连分块目录一起删；只有拿不到目录权限时主线程才传 false
+      const removeParts = message.removeParts !== false
       const entry = running.get(id)
       if (entry) {
         // 运行中的任务：锁已经在手里，交给这次清理，不重新取
@@ -1300,6 +1685,7 @@ export function createCore(deps) {
         if (outcome.outcome !== 'not-started' || entry.release !== null) {
           await cleanup(id, {
             removeFile,
+            removeParts,
             release: entry.release,
             reply,
             // 只有运行真的以取消结束时，这次运行才还没有终态事件；prepare 阶段就被取消的运行从未开始，不算
@@ -1313,7 +1699,7 @@ export function createCore(deps) {
 
       const release = await acquireTaskLock(locks, id)
       if (release === null) throw alreadyRunning(id, 'in another tab')
-      await cleanup(id, { removeFile, release, reply })
+      await cleanup(id, { removeFile, removeParts, release, reply })
     },
 
     async list({ reply }) {
@@ -1323,17 +1709,42 @@ export function createCore(deps) {
       for (const record of records) {
         const writtenOut =
           record.fileSize !== null && record.mergedSize >= record.fileSize
-        // 残留：文件已经完整的记录（含 0 字节文件）。运行表里的不碰，它们还活着
         if (writtenOut && !running.has(record.id)) {
-          try {
-            await store.apply({
-              deleteTaskId: record.id,
-              deleteChunksOf: record.id,
-            })
-          } catch {
-            // 单条删不掉就跳过：只删记录不动文件，下次 list 再试
+          // 范围齐了的记录（含 0 字节文件），且不在运行表里：是不是残留，按写入方式定
+          const layout =
+            record.writeMode === 'direct'
+              ? (record.directLayout ?? null)
+              : 'buffered'
+          // 分块直写要拼接完成（assembled，方案 3.5 的 I10）才算残留：范围齐了但拼接没做成的记录留给 resume()。
+          // 单文件直写每一次提交都整体替换目标文件，范围齐了文件就是完整的。这两种另核对目标文件现在的大小，
+          // 之后被外部改动过的（或读不到的）不算；缓冲写盘的记录不碰文件
+          const leftover =
+            layout === 'buffered' ||
+            ((layout !== 'chunked' || record.assembled === true) &&
+              (await sizeMatches(record)))
+          if (leftover) {
+            // 分块直写先删分块目录：删干净（或本来就没有）才删记录、不进应答；没删干净记录留着，照常进应答，
+            // 由使用方带着手势清掉（resume() 或 cancel()），下一次 list 再试
+            const clean =
+              layout !== 'chunked' ||
+              (await removePartsDirectory(
+                /** @type {FileSystemDirectoryHandle} */ (
+                  record.directoryHandle
+                ),
+                /** @type {string} */ (record.partsName),
+              ))
+            if (clean) {
+              try {
+                await store.apply({
+                  deleteTaskId: record.id,
+                  deleteChunksOf: record.id,
+                })
+              } catch {
+                // 单条删不掉就跳过：只删记录不动文件，下次 list 再试
+              }
+              continue
+            }
           }
-          continue
         }
         const chunks = await store.getChunks(record.id)
         tasks.push(toTaskInfo({ ...record, chunks }))
@@ -1350,11 +1761,19 @@ export function createCore(deps) {
           record === undefined
             ? null
             : toTaskInfo({ ...record, chunks }, { withHandle: true }),
-        chunks: chunks.map(({ start, end, updatedAt }) => ({
-          start,
-          end,
-          updatedAt,
-        })),
+        // 缓冲写盘给分片的位置；直接写盘给已提交的范围，时间取记录的 updatedAt
+        chunks:
+          record !== undefined && record.writeMode === 'direct'
+            ? (record.written ?? []).map(({ start, end }) => ({
+                start,
+                end,
+                updatedAt: record.updatedAt,
+              }))
+            : chunks.map(({ start, end, updatedAt }) => ({
+                start,
+                end,
+                updatedAt,
+              })),
       })
     },
   }

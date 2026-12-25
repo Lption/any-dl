@@ -69,6 +69,18 @@ describe('DownloadError', () => {
     }
   })
 
+  // TC-033：两条文案的含义随直接写盘扩大，错误码不新增（上面仍是 22 个）
+  it('mentions in two default messages what direct writing added to them', () => {
+    assert.match(
+      new DownloadError('ERR_WRITE_FAILED').message,
+      /does not have the expected size after the final write/,
+    )
+    assert.match(
+      new DownloadError('ERR_FILE_CHANGED').message,
+      /part file was truncated or removed repeatedly/,
+    )
+  })
+
   it('keeps a custom message and every detail it is given', () => {
     const cause = new Error('root cause')
     const error = new DownloadError('ERR_SIZE_MISMATCH', 'size differs', {
@@ -436,6 +448,7 @@ describe('defaults', () => {
     assert.ok(Object.isFrozen(DEFAULTS))
   })
 
+  // TC-032
   it('exposes the fixed constants', () => {
     assert.deepEqual(CONSTANTS, {
       WATCHDOG_INTERVAL_MS: 1000,
@@ -444,6 +457,11 @@ describe('defaults', () => {
       DB_NAME: 'any-dl',
       DB_VERSION: 1,
       LOCK_PREFIX: 'any-dl:',
+      // 8 MiB
+      ASSEMBLY_READ_BYTES: 8388608,
+      PARTS_PREFIX_MAX_BYTES: 48,
+      PARTS_DIR_SUFFIX: '.parts',
+      PART_FILE_PREFIX: 'part-',
     })
   })
 

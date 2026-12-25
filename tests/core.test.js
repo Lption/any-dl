@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test'
+import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import path from 'node:path'
@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { CONSTANTS } from '../src/defaults.js'
 import { DownloadError } from '../src/errors.js'
 import { acceptChunk, createCore, prepare, run } from '../src/worker/core.js'
+import { coveredSize, prefixLength } from '../src/worker/ranges.js'
 import { expectDownloadError } from './helpers/expect.js'
 import { createFakeClock } from './helpers/fake-clock.js'
 import {
@@ -15,7 +16,7 @@ import {
   hang,
   respond,
 } from './helpers/fake-fetch.js'
-import { createFakeFile } from './helpers/fake-fs.js'
+import { createFakeDirectory, createFakeFile } from './helpers/fake-fs.js'
 import { createFakeLocks } from './helpers/fake-locks.js'
 import { createMemoryStore } from './helpers/memory-store.js'
 
@@ -200,7 +201,7 @@ function pick(/** @type {any} */ object, /** @type {string[]} */ keys) {
  * 造一条发给 Worker 的 `start` 任务。
  *
  * @param {string} id
- * @param {{ url: string, fileSize?: number | null, fileHandle: any, chunkSize?: number, parallel?: number, owned?: boolean }} fields
+ * @param {{ url: string, fileSize?: number | null, fileHandle: any, chunkSize?: number, parallel?: number, owned?: boolean, writeMode?: import('../src/types.js').WriteMode }} fields
  * @returns {StartTask}
  */
 function task(id, { url, fileSize = null, fileHandle, ...rest }) {
@@ -4438,5 +4439,2139 @@ describe('createCore · handleMessage and a crashing run', () => {
       held: false,
       unhandled: ['Error: boom'],
     })
+  })
+})
+
+describe('createCore · chunked direct writing', () => {
+  /** @typedef {ReturnType<typeof createFakeDirectory>} FakeDirectory */
+  /** @typedef {ReturnType<typeof createFakeFile>} FakeFile */
+
+  // 分块直写的现场：目标文件 `A.bin` 在假目录里，分块目录叫 `<文件名>.<固定后缀>.parts`（名字由主线程生成，这里写死）
+  const SUFFIX = '1a2b3c4d'
+  const partsName = (/** @type {string} */ id) => `${id}.bin.${SUFFIX}.parts`
+  /** 确定性内容在窗口 k 里的前 `length` 字节 */
+  const windowBytes = (/** @type {number} */ k, /** @type {number} */ length) =>
+    contentOf(k * 1000 + length).subarray(k * 1000)
+
+  /** 本组用例建出来的假目录：每条用例结束时核对没有留下打开的流（I8） */
+  const directories = /** @type {FakeDirectory[]} */ ([])
+  afterEach(() => {
+    const opened = directories.reduce(
+      (sum, directory) => sum + directory.openStreams(),
+      0,
+    )
+    directories.length = 0
+    assert.equal(opened, 0, 'a stream was left open when the test ended')
+  })
+
+  /**
+   * 一套分块直写的现场。
+   *
+   * @typedef {object} ChunkedRig
+   * @property {FakeDirectory} directory 目标文件所在的目录
+   * @property {FakeFile} target 目标文件：目录模式下的占位文件，或使用方给的旧文件
+   * @property {FakeDirectory | undefined} parts 分块目录；还没有时是 `undefined`
+   * @property {(fields?: Record<string, unknown>) => StartTask} task 造一条分块直写的 `start` 任务
+   * @property {(k: number, length: number) => FakeFile} part 往分块目录里放 `part-<k>`（分块目录按需建出来）
+   */
+
+  /**
+   * @param {Harness} h
+   * @param {{ id?: string, content?: Uint8Array }} [options] `content` 是目标文件已有的内容，缺省是空的占位文件
+   * @returns {ChunkedRig}
+   */
+  function createChunkedRig(h, { id = 'A', content } = {}) {
+    const directory = createFakeDirectory({
+      log: h.timeline,
+      files: [{ name: `${id}.bin`, content }],
+    })
+    directories.push(directory)
+    const target = /** @type {FakeFile} */ (directory.file(`${id}.bin`))
+    return {
+      directory,
+      target,
+      get parts() {
+        return directory.dir(partsName(id))
+      },
+      task: (fields = {}) =>
+        /** @type {StartTask} */ (
+          /** @type {unknown} */ ({
+            id,
+            url: 'a',
+            fileName: `${id}.bin`,
+            fileHandle: target.handle,
+            owned: true,
+            writeMode: 'direct',
+            directLayout: 'chunked',
+            directoryHandle: directory.handle,
+            partsName: partsName(id),
+            ...fields,
+          })
+        ),
+      part(k, length) {
+        const parts =
+          directory.dir(partsName(id)) ?? directory.addDirectory(partsName(id))
+        return parts.add(`part-${k}`, windowBytes(k, length))
+      },
+    }
+  }
+
+  /**
+   * 往库里直接放一条分块直写的记录，相当于上一次运行留下的现场。
+   *
+   * @param {Harness} h
+   * @param {ChunkedRig} rig
+   * @param {Partial<TaskRecord>} [fields]
+   */
+  async function seedChunked(h, rig, fields = {}) {
+    const id = fields.id ?? 'A'
+    await h.store.apply({
+      putTask: {
+        ...newRecord(id),
+        fileHandle: rig.target.handle,
+        writeMode: 'direct',
+        directLayout: 'chunked',
+        written: [],
+        directoryHandle: rig.directory.handle,
+        partsName: partsName(id),
+        ...fields,
+      },
+    })
+  }
+
+  /** 快照里与进度有关的全部字段 */
+  const sizesOf = (/** @type {TaskInfo | undefined} */ info) => {
+    assert.ok(info, 'the event was expected to carry a task snapshot')
+    return pick(info, ['mergedSize', 'bufferedSize', 'loaded', 'savedSize'])
+  }
+
+  /**
+   * `hold()` 挂住的那道门。门在回调里挂上，类型检查看不到那次赋值，所以经这里取出。
+   *
+   * @param {import('./helpers/fake-fs.js').FakeFsHold | null} gate
+   * @returns {import('./helpers/fake-fs.js').FakeFsHold}
+   */
+  const held = (gate) =>
+    /** @type {import('./helpers/fake-fs.js').FakeFsHold} */ (gate)
+
+  /**
+   * 记下分块目录里出现过的每个分块文件。分块目录在 `finalize()` 里会被删掉，假文件对象在删掉之后仍可查调用日志。
+   *
+   * @param {Harness} h
+   * @param {ChunkedRig} rig
+   * @returns {Map<string, FakeFile>}
+   */
+  function watchParts(h, rig) {
+    /** @type {Map<string, FakeFile>} */
+    const files = new Map()
+    h.watch(() => {
+      for (const [name, file] of rig.parts?.files ?? []) files.set(name, file)
+    })
+    return files
+  }
+
+  // TC-095
+  it('runs a multi-window task to completion: the target is assembled byte for byte, no chunk is ever stored, and the record and the parts directory are gone', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    const content = contentOf(2500)
+    const server = h.serve('a', content)
+
+    const reply = resultOf(await h.start(rig.task({ fileSize: 2500 })))
+    assert.deepEqual(
+      pick(reply.task, ['writeMode', 'directLayout', 'savedSize', 'assembled']),
+      {
+        writeMode: 'direct',
+        directLayout: 'chunked',
+        savedSize: 0,
+        assembled: false,
+      },
+    )
+    assert.equal(reply.resumed, false)
+    await h.until(() => server.requests.length === 3)
+    assert.deepEqual(h.memory.chunkStarts('A'), [])
+    const done = await h.terminal('A')
+
+    assert.equal(done.type, 'completed')
+    // 分块直写全程不往 chunks 表写分片
+    assert.deepEqual(h.memory.chunkStarts('A'), [])
+    assert.equal(h.memory.putChunksBytes, 0)
+    sameBytes(rig.target.content, content)
+    assert.equal(await h.store.getTask('A'), undefined)
+    assert.equal(rig.directory.dir(partsName('A')), undefined)
+    assert.deepEqual(
+      pick(done.task, [
+        'mergedSize',
+        'bufferedSize',
+        'loaded',
+        'savedSize',
+        'assembled',
+      ]),
+      {
+        mergedSize: 2500,
+        bufferedSize: 0,
+        loaded: 2500,
+        savedSize: 2500,
+        assembled: true,
+      },
+    )
+    assert.deepEqual(
+      terminalsOf(h, 'A').map((event) => event.type),
+      ['completed'],
+    )
+  })
+
+  // TC-096、TC-097
+  it('reports the four progress fields of every snapshot as the data model says, and commits each piece as soon as it arrives', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    const content = contentOf(2500)
+    // 一片一片地来，每片的提交落在不同的假时刻上
+    h.serve('a', content, { drip: { bytes: 100, everyMs: SECOND } })
+    /** 每个 progress 快照，连同当时库里的记录 */
+    const seen =
+      /** @type {{ info: TaskInfo, stored: TaskRecord | undefined }[]} */ ([])
+    h.watch((message) => {
+      if (message.type === 'progress' && message.id === 'A' && message.task) {
+        seen.push({ info: message.task, stored: h.memory.task('A') })
+      }
+    })
+
+    await h.start(rig.task({ fileSize: 2500 }), { ...OPTIONS, parallel: 1 })
+    const done = await h.terminal('A')
+    assert.equal(done.type, 'completed')
+    // 初始快照，加三片各一次
+    assert.equal(seen.length, 4)
+    for (const { info, stored } of seen) {
+      assert.ok(stored, 'the record is expected to be in the store')
+      assert.equal(info.writeMode, 'direct')
+      assert.equal(info.directLayout, 'chunked')
+      assert.equal(info.assembled, false)
+      assert.equal(info.bufferedSize, info.loaded - info.mergedSize)
+      assert.equal(info.mergedSize, prefixLength(stored.written ?? []))
+      assert.equal(info.savedSize, coveredSize(stored.written ?? []))
+      // I9：已提交的恒是已接收的一部分
+      assert.ok(info.savedSize <= info.loaded)
+      // 分片下完即提交（TC-097）：每片之后 savedSize === loaded，与第一期「每片落库」同粒度
+      assert.equal(info.savedSize, info.loaded)
+      // updatedAt 取记录上的值：接收分片不刷新它，只有落库的改动才刷新
+      assert.equal(info.updatedAt, stored.updatedAt)
+    }
+    assert.deepEqual(
+      seen.map(({ info }) => sizesOf(info)),
+      [
+        { mergedSize: 0, bufferedSize: 0, loaded: 0, savedSize: 0 },
+        { mergedSize: 1000, bufferedSize: 0, loaded: 1000, savedSize: 1000 },
+        { mergedSize: 2000, bufferedSize: 0, loaded: 2000, savedSize: 2000 },
+        { mergedSize: 2500, bufferedSize: 0, loaded: 2500, savedSize: 2500 },
+      ],
+    )
+    // 三次提交落在不同的假时刻上，快照里的 updatedAt 跟着走
+    assert.deepEqual(
+      seen.map(({ info }) => info.updatedAt),
+      seen.map(({ stored }) => stored?.updatedAt),
+    )
+    assert.notEqual(seen[1].info.updatedAt, seen[2].info.updatedAt)
+    assert.notEqual(seen[2].info.updatedAt, seen[3].info.updatedAt)
+    sameBytes(rig.target.content, content)
+  })
+
+  // TC-098
+  it('pause: the event and the reply carry savedSize === loaded, and resuming only asks for the ranges that are missing', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    const content = contentOf(2500)
+    // 服务器截短到 600：窗口 0 由两片拼成，窗口 1 里有还没写满的段；起点 1200 的请求停在在途
+    const server = h.serve('a', content, { maxRange: 600, stallStarts: [1200] })
+    await h.start(rig.task({ fileSize: 2500 }), { ...OPTIONS, parallel: 1 })
+    await h.until(() => server.requests.length === 3)
+    // 最后一次 progress：窗口 0 已提交，窗口 1 收到了 [1000,1199] 还没提交
+    const last = h.events('A', 'progress').at(-1)?.task
+    assert.deepEqual(sizesOf(last), {
+      mergedSize: 1000,
+      bufferedSize: 200,
+      loaded: 1200,
+      savedSize: 1000,
+    })
+
+    const result = resultOf(await h.replyTo(h.send({ type: 'pause', id: 'A' })))
+    const ended = await h.terminal('A')
+
+    assert.deepEqual([ended.type, ended.reason], ['paused', 'user'])
+    // settle 把还没提交的段提交了，快照重取：提交了多少、快照里就体现多少。
+    // [0,999] 与 [1000,1199] 相接，整理成一段 [0,1199]，所以连续前缀到了 1200
+    assert.deepEqual(sizesOf(ended.task), {
+      mergedSize: 1200,
+      bufferedSize: 0,
+      loaded: 1200,
+      savedSize: 1200,
+    })
+    assert.deepEqual(result.task, ended.task)
+    assert.deepEqual(h.memory.task('A')?.written, [{ start: 0, end: 1199 }])
+    // 没有留下打开的流
+    assert.equal(rig.directory.openStreams(), 0)
+
+    // 续传：已提交的不再请求
+    const resumed = h.serve('b', content)
+    await h.start(rig.task({ url: 'b', fileSize: 2500 }), {
+      ...OPTIONS,
+      parallel: 1,
+    })
+    assert.equal(
+      (await h.until(() => terminalsOf(h, 'A')[1])).type,
+      'completed',
+    )
+    assert.deepEqual(starts(resumed.requests), [
+      [1200, 1999],
+      [2000, 2499],
+    ])
+    sameBytes(rig.target.content, content)
+  })
+
+  // TC-099
+  it('a new run on a record that stopped halfway only downloads the ranges that were not committed', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    const content = contentOf(2500)
+    // 上一次运行（刷新之前）提交了窗口 0 和窗口 2；窗口 1 里留着没提交过的 300 字节
+    await seedChunked(h, rig, {
+      fileSize: 2500,
+      mergedSize: 1000,
+      written: [
+        { start: 0, end: 999 },
+        { start: 2000, end: 2499 },
+      ],
+    })
+    rig.part(0, 1000)
+    rig.part(1, 300)
+    rig.part(2, 500)
+    const server = h.serve('a', content)
+    const partsFiles = watchParts(h, rig)
+
+    const reply = resultOf(await h.start(rig.task({ fileSize: 2500 })))
+
+    assert.equal(reply.resumed, true)
+    assert.equal(reply.reset, false)
+    assert.equal((await h.terminal('A')).type, 'completed')
+    assert.deepEqual(starts(server.requests), [[1000, 1999]])
+    sameBytes(rig.target.content, content)
+    // 没提交过的分块文件里的旧内容不保留
+    assert.deepEqual(
+      (partsFiles.get('part-1')?.calls ?? [])
+        .filter((call) => call.method === 'createWritable')
+        .map((call) => call.args),
+      [[]],
+    )
+  })
+
+  // TC-100
+  it('refuses to resume with a different writeMode: ERR_INVALID_TASK, the record untouched', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    const server = h.serve('a', contentOf(2500))
+    await seedChunked(h, rig, {
+      fileSize: 2500,
+      mergedSize: 1000,
+      written: [{ start: 0, end: 999 }],
+    })
+    const before = h.memory.task('A')
+
+    for (const writeMode of ['buffered', 'weird']) {
+      const reply = await h.replyTo(
+        h.send({
+          type: 'start',
+          task: rig.task({ fileSize: 2500, writeMode }),
+          defaults: OPTIONS,
+        }),
+      )
+      errorOf(reply, 'ERR_INVALID_TASK')
+      assert.match(
+        reply.error?.message ?? '',
+        /writeMode cannot change when resuming/,
+      )
+      assert.deepEqual(h.memory.task('A'), before)
+    }
+    assert.equal(server.requests.length, 0)
+
+    // 反过来也一样：缓冲写盘的记录不能按直接写盘续传
+    const file = createFakeFile({ exists: false })
+    await seed(h, { id: 'B', fileSize: 2500, fileHandle: file.handle })
+    const reply = await h.replyTo(
+      h.send({
+        type: 'start',
+        task: task('B', {
+          url: 'a',
+          fileHandle: file.handle,
+          writeMode: 'direct',
+        }),
+        defaults: OPTIONS,
+      }),
+    )
+    errorOf(reply, 'ERR_INVALID_TASK')
+    assert.equal(server.requests.length, 0)
+  })
+
+  // TC-101
+  it('a record without writeMode resumes as buffered writing, with the new fields filled in on the fly', async () => {
+    const h = createHarness()
+    const content = contentOf(2500)
+    // 文件里已经有 [0,1000)，与记录的 mergedSize 一致
+    const file = createFakeFile({ content: content.subarray(0, 1000) })
+    await seed(h, {
+      id: 'A',
+      fileSize: 2500,
+      mergedSize: 1000,
+      fileHandle: file.handle,
+      chunks: [piece(1000, 1000, 3)],
+    })
+    assert.equal(
+      'writeMode' in /** @type {object} */ (h.memory.task('A')),
+      false,
+    )
+    const server = h.serve('a', content)
+
+    const reply = resultOf(
+      await h.replyTo(
+        h.send({
+          type: 'start',
+          task: task('A', { url: 'a', fileHandle: file.handle }),
+          defaults: OPTIONS,
+        }),
+      ),
+    )
+
+    assert.equal(reply.resumed, true)
+    assert.deepEqual(
+      pick(reply.task, [
+        'writeMode',
+        'directLayout',
+        'loaded',
+        'savedSize',
+        'assembled',
+      ]),
+      {
+        writeMode: 'buffered',
+        directLayout: null,
+        loaded: 2000,
+        savedSize: 2000,
+        assembled: false,
+      },
+    )
+    assert.equal((await h.terminal('A')).type, 'completed')
+    assert.deepEqual(starts(server.requests), [[2000, 2499]])
+    sameBytes(file.content, content)
+  })
+
+  // TC-102
+  it('refuses to resume a direct record that violates the invariants: ERR_STORAGE, without touching any file', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    const server = h.serve('a', contentOf(400))
+    const good = {
+      fileSize: 400,
+      mergedSize: 200,
+      written: [
+        { start: 0, end: 199 },
+        { start: 300, end: 399 },
+      ],
+    }
+    const bad = [
+      { ...good, directLayout: undefined },
+      { ...good, directLayout: 'weird' },
+      {
+        ...good,
+        written: [
+          { start: 300, end: 399 },
+          { start: 0, end: 199 },
+        ],
+      },
+      {
+        ...good,
+        written: [
+          { start: 0, end: 199 },
+          { start: 100, end: 399 },
+        ],
+      },
+      { ...good, written: [{ start: 0, end: 400 }] },
+      { ...good, written: [{ start: -1, end: 199 }] },
+      { ...good, written: [{ start: 0.5, end: 199 }] },
+      { ...good, written: [{ start: 0, end: Number.MAX_SAFE_INTEGER + 1 }] },
+      { ...good, written: 'nope' },
+      { ...good, directoryHandle: undefined },
+      { ...good, partsName: undefined },
+    ]
+    for (const [index, fields] of bad.entries()) {
+      await h.store.apply({ deleteTaskId: 'A' })
+      await seedChunked(
+        h,
+        rig,
+        /** @type {Partial<TaskRecord>} */ (/** @type {unknown} */ (fields)),
+      )
+      const reply = await h.replyTo(
+        h.send({
+          type: 'start',
+          task: rig.task({ fileSize: 400 }),
+          defaults: OPTIONS,
+        }),
+      )
+      errorOf(reply, 'ERR_STORAGE')
+      assert.match(
+        reply.error?.message ?? '',
+        /cannot be resumed/,
+        `case ${index}`,
+      )
+    }
+    // 记录上的 writeMode 不是两个值之一：同样是坏记录
+    await h.store.apply({ deleteTaskId: 'A' })
+    await seedChunked(
+      h,
+      rig,
+      /** @type {Partial<TaskRecord>} */ (
+        /** @type {unknown} */ ({ ...good, writeMode: 'weird' })
+      ),
+    )
+    // 不带 writeMode 地续传：记录上的 writeMode 不是两个值之一，同样是坏记录
+    const withoutMode = /** @type {Record<string, unknown>} */ ({
+      ...rig.task({ fileSize: 400 }),
+    })
+    delete withoutMode.writeMode
+    errorOf(
+      await h.replyTo(
+        h.send({
+          type: 'start',
+          task: /** @type {StartTask} */ (/** @type {unknown} */ (withoutMode)),
+          defaults: OPTIONS,
+        }),
+      ),
+      'ERR_STORAGE',
+    )
+    assert.equal(server.requests.length, 0)
+    // 没有碰任何文件
+    assert.deepEqual(rig.directory.log(), [])
+    assert.deepEqual(rig.target.log(), [])
+  })
+
+  it('a new direct task needs a valid directLayout and, when chunked, a directoryHandle and partsName', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    const cases = [
+      { directLayout: undefined },
+      { directLayout: 'weird' },
+      { directoryHandle: undefined },
+      { partsName: undefined },
+      { writeMode: 'weird' },
+    ]
+    for (const fields of cases) {
+      const reply = await h.replyTo(
+        h.send({
+          type: 'start',
+          task: rig.task({ fileSize: 2500, ...fields }),
+          defaults: OPTIONS,
+        }),
+      )
+      errorOf(reply, 'ERR_INVALID_TASK')
+    }
+    assert.equal(await h.store.getTask('A'), undefined)
+    assert.deepEqual(h.core.getRunningIds(), [])
+  })
+
+  // TC-103
+  it('a changed file size resets the record: written and mergedSize are cleared, the old part files are left alone, and every byte is downloaded again', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    // 上一次运行按 3000 字节下载，窗口 0 已提交
+    await seedChunked(h, rig, {
+      fileSize: 3000,
+      mergedSize: 1000,
+      written: [{ start: 0, end: 999 }],
+    })
+    rig.part(0, 1000)
+    const content = contentOf(5000)
+    const server = h.serve('a', content)
+    const partsFiles = watchParts(h, rig)
+    // 库里的记录在初始进度那一刻的样子（prepare 交给 store 的是之后被 run 就地修改的那个对象，所以读库里的副本）
+    let afterReset = /** @type {TaskRecord | undefined} */ (undefined)
+    h.watch((message) => {
+      if (!afterReset && message.type === 'progress' && message.id === 'A') {
+        afterReset = h.memory.task('A')
+      }
+    })
+
+    const reply = resultOf(await h.start(rig.task({ fileSize: 5000 })))
+
+    assert.equal(reply.reset, true)
+    assert.deepEqual(
+      pick(afterReset ?? {}, ['fileSize', 'written', 'mergedSize']),
+      { fileSize: 5000, written: [], mergedSize: 0 },
+    )
+    assert.equal((await h.terminal('A')).type, 'completed')
+    assert.deepEqual(starts(server.requests), [
+      [0, 999],
+      [1000, 1999],
+      [2000, 2999],
+      [3000, 3999],
+      [4000, 4999],
+    ])
+    sameBytes(rig.target.content, content)
+    // 旧分块文件不删也不出错：它被整体重写，窗口 0 的流不带 keepExistingData
+    const part0 = partsFiles.get('part-0')
+    assert.ok(part0, 'part-0 was written')
+    assert.equal(
+      part0.calls.some((call) => call.method === 'remove'),
+      false,
+    )
+    assert.deepEqual(
+      part0.calls
+        .filter((call) => call.method === 'createWritable')
+        .map((call) => call.args),
+      [[]],
+    )
+  })
+
+  // TC-104
+  it('a size mismatch reported while running resets through the sink: open streams are aborted, pending is dropped, and every byte is downloaded again', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    const content = contentOf(2500)
+    // 服务器截短到 600：窗口 0 由两片拼成并提交之后，窗口 1 里有一段还在打开的流里
+    const server = createFakeServer(content, { maxRange: 600 })
+    h.mount('a', server.fetch)
+    const partsFiles = watchParts(h, rig)
+    // 那之后服务器改报文件有 6000 字节
+    const changed = createFakeServer(contentOf(6000), { maxRange: 600 })
+    let switched = false
+    h.watch((message) => {
+      if (
+        !switched &&
+        message.type === 'progress' &&
+        message.id === 'A' &&
+        message.task?.mergedSize === 1000
+      ) {
+        switched = true
+        h.mount('a', changed.fetch)
+      }
+    })
+
+    await h.start(rig.task({ fileSize: 2500 }), { ...OPTIONS, parallel: 1 })
+    const done = await h.terminal('A')
+
+    assert.deepEqual([done.type, done.reason], ['paused', 'error'])
+    assert.deepEqual(pick(done.error, ['code', 'expectedSize', 'actualSize']), {
+      code: 'ERR_SIZE_MISMATCH',
+      expectedSize: 2500,
+      actualSize: 6000,
+    })
+    // 重置之后两者都是 0：事件里的快照
+    assert.deepEqual(sizesOf(done.task), {
+      mergedSize: 0,
+      bufferedSize: 0,
+      loaded: 0,
+      savedSize: 0,
+    })
+    assert.equal(done.task?.fileSize, 6000)
+    // 已结束的任务再 pause：应答里的快照同样如此
+    const after = resultOf(await h.replyTo(h.send({ type: 'pause', id: 'A' })))
+    assert.deepEqual(sizesOf(after.task), sizesOf(done.task))
+    assert.deepEqual(
+      pick(h.memory.task('A') ?? {}, ['fileSize', 'written', 'mergedSize']),
+      { fileSize: 6000, written: [], mergedSize: 0 },
+    )
+    // 打开的流被中止并等到结束，没有 close
+    const part1 = partsFiles.get('part-1')
+    assert.ok(part1, 'part-1 was written')
+    assert.ok(part1.log().includes('abort'))
+    assert.equal(part1.log().includes('close'), false)
+    assert.equal(rig.directory.openStreams(), 0)
+    // settle('paused') 没有东西可提交：落库里最后一次就是重置那一次
+    const lastApply = h.memory.applies.at(-1)?.changes.putTask
+    assert.deepEqual(lastApply?.written, [])
+    assert.equal(lastApply?.mergedSize, 0)
+
+    // 续传：每个字节都重新请求，流不带 keepExistingData
+    const resumed = h.serve('b', contentOf(6000))
+    await h.start(rig.task({ url: 'b', fileSize: 6000 }))
+    assert.equal(
+      (await h.until(() => terminalsOf(h, 'A')[1])).type,
+      'completed',
+    )
+    assert.deepEqual(starts(resumed.requests), [
+      [0, 999],
+      [1000, 1999],
+      [2000, 2999],
+      [3000, 3999],
+      [4000, 4999],
+      [5000, 5999],
+    ])
+    const fresh = contentOf(6000)
+    sameBytes(rig.target.content, fresh)
+    for (const name of ['part-0', 'part-1']) {
+      const file = partsFiles.get(name)
+      assert.ok(file, `${name} was written`)
+      assert.deepEqual(
+        file.calls
+          .filter((call) => call.method === 'createWritable')
+          .map((call) => call.args),
+        [[], []],
+      )
+    }
+  })
+
+  // TC-105 ①
+  it('open() drops the ranges whose part file was truncated before the run: the initial progress reflects it and they are downloaded again', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    const content = contentOf(3000)
+    await seedChunked(h, rig, {
+      fileSize: 3000,
+      mergedSize: 2000,
+      written: [
+        { start: 0, end: 999 },
+        { start: 1000, end: 1999 },
+      ],
+    })
+    // part-0 被外部截短到 400 字节
+    rig.part(0, 400)
+    rig.part(1, 1000)
+    const server = h.serve('a', content)
+
+    await h.start(rig.task({ fileSize: 3000 }))
+    const done = await h.terminal('A')
+
+    // 初始进度反映丢掉之后的范围：只剩 [1000,1999]，连续前缀是 0，所以这 1000 字节都算在 bufferedSize 里
+    const first = h.events('A', 'progress')[0]?.task
+    assert.deepEqual(sizesOf(first), {
+      mergedSize: 0,
+      bufferedSize: 1000,
+      loaded: 1000,
+      savedSize: 1000,
+    })
+    assert.equal(done.type, 'completed')
+    assert.deepEqual(starts(server.requests), [
+      [0, 999],
+      [2000, 2999],
+    ])
+    sameBytes(rig.target.content, content)
+  })
+
+  // TC-105 ②
+  it('dropping ranges more than MAX_RESETS times in one run ends it as paused(ERR_FILE_CHANGED)', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    const content = contentOf(2000)
+    await seedChunked(h, rig, {
+      fileSize: 2000,
+      mergedSize: 2000,
+      written: [
+        { start: 0, end: 999 },
+        { start: 1000, end: 1999 },
+      ],
+    })
+    // 运行之前 part-0 就被截短：open() 丢一次
+    const part0 = rig.part(0, 400)
+    const part1 = rig.part(1, 1000)
+    const server = h.serve('a', content)
+    // 初始进度发出时 open() 已经过去：挂住下一次读 part-0 的大小，那是收尾校验
+    /** @type {import('./helpers/fake-fs.js').FakeFsHold | null} */
+    let gate = null
+    h.watch((message) => {
+      if (!gate && message.type === 'progress' && message.id === 'A') {
+        gate = part0.hold('getFile')
+      }
+    })
+
+    await h.start(rig.task({ fileSize: 2000 }))
+    await h.until(() => gate !== null)
+    // 两次收尾校验各发现 part-1 被截短、各丢一次范围
+    for (let round = 0; round < 2; round++) {
+      const current = /** @type {import('./helpers/fake-fs.js').FakeFsHold} */ (
+        gate
+      )
+      let entered = false
+      current.entered.then(() => {
+        entered = true
+      })
+      await h.until(() => entered)
+      part1.content = part1.content.subarray(0, 300)
+      gate = part0.hold('getFile')
+      current.release()
+    }
+    const done = await h.terminal('A')
+
+    assert.deepEqual([done.type, done.reason], ['paused', 'error'])
+    assert.deepEqual(pick(done.error, ['code']), { code: 'ERR_FILE_CHANGED' })
+    // open() 丢一次之后补下窗口 0，第一次收尾校验丢一次之后补下窗口 1；第二次收尾校验再丢一次时
+    // 归零的次数超过 MAX_RESETS，在重新请求之前就以 ERR_FILE_CHANGED 结束
+    assert.deepEqual(starts(server.requests), [
+      [0, 999],
+      [1000, 1999],
+    ])
+    // 目标文件没有被拼接
+    assert.equal(
+      rig.target.calls.some((call) => call.method === 'createWritable'),
+      false,
+    )
+    assert.equal(rig.directory.openStreams(), 0)
+  })
+
+  // TC-106、TC-107
+  it('cancel removes the parts directory whatever removeFile says, and reports the two outcomes separately', async () => {
+    const cases = /** @type {[Record<string, unknown>, boolean][]} */ ([
+      [{}, false],
+      [{ removeFile: true }, true],
+      [{ removeFile: false }, false],
+    ])
+    for (const [options, fileRemoved] of cases) {
+      const h = createHarness()
+      const rig = createChunkedRig(h)
+      // 窗口 0 已提交，窗口 1 的请求停在在途
+      const server = h.serve('a', contentOf(2500), { stallStarts: [1000] })
+      await h.start(rig.task({ fileSize: 2500 }), { ...OPTIONS, parallel: 2 })
+      await h.until(() => server.requests.length === 2)
+      assert.ok(rig.parts?.file('part-0'), 'part-0 was written')
+
+      const reply = await h.replyTo(
+        h.send(
+          /** @type {Omit<RequestMessage, 'requestId'>} */ ({
+            type: 'cancel',
+            id: 'A',
+            ...options,
+          }),
+        ),
+      )
+
+      // 目标文件按 removeFile（没传就是不删）；分块目录三种传法下都删。两个字段各管各的（TC-107）
+      assert.deepEqual(reply.result, { fileRemoved, partsRemoved: true })
+      assert.deepEqual(
+        h
+          .events('A', 'cancelled')
+          .map((event) => pick(event, ['fileRemoved', 'partsRemoved'])),
+        [{ fileRemoved, partsRemoved: true }],
+      )
+      assert.deepEqual(
+        terminalsOf(h, 'A').map((event) => event.type),
+        ['cancelled'],
+      )
+      // 目标文件按 removeFile（没传就是不删）：删掉了就不在了
+      assert.equal(rig.target.exists, !fileRemoved)
+      assert.equal(rig.directory.dir(partsName('A')), undefined)
+      assert.equal(await h.store.getTask('A'), undefined)
+      assert.deepEqual(
+        server.requests.map((request) => request.signal.reason),
+        ['cancel', 'cancel'],
+      )
+      await microtasks()
+      assert.equal(h.locks.held(lockName('A')), false)
+    }
+  })
+
+  // TC-108
+  it('cancel with removeParts: false leaves the parts directory and reports partsRemoved: false', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    const server = h.serve('a', contentOf(2500), { stallStarts: [1000] })
+    await h.start(rig.task({ fileSize: 2500 }), { ...OPTIONS, parallel: 2 })
+    await h.until(() => server.requests.length === 2)
+
+    const reply = await h.replyTo(
+      h.send({ type: 'cancel', id: 'A', removeFile: true, removeParts: false }),
+    )
+
+    assert.deepEqual(reply.result, { fileRemoved: true, partsRemoved: false })
+    assert.deepEqual(
+      h
+        .events('A', 'cancelled')
+        .map((event) => pick(event, ['fileRemoved', 'partsRemoved'])),
+      [{ fileRemoved: true, partsRemoved: false }],
+    )
+    assert.equal(rig.target.exists, false)
+    // 分块目录与里面的分块文件原样留着
+    assert.deepEqual([...(rig.parts?.files.keys() ?? [])], ['part-0'])
+    assert.equal(await h.store.getTask('A'), undefined)
+  })
+
+  // TC-109
+  it('cancel is not blocked when the parts directory cannot be removed: the record goes, partsRemoved is false and the directory stays', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    await seedChunked(h, rig, {
+      fileSize: 2500,
+      mergedSize: 1000,
+      written: [{ start: 0, end: 999 }],
+    })
+    rig.part(0, 1000)
+    // 分块目录里种一个删不掉的子目录
+    rig.parts?.addDirectory('stuck')
+
+    const reply = await h.replyTo(
+      h.send({ type: 'cancel', id: 'A', removeFile: true }),
+    )
+
+    assert.deepEqual(reply.result, { fileRemoved: true, partsRemoved: false })
+    assert.deepEqual(
+      h
+        .events('A', 'cancelled')
+        .map((event) => pick(event, ['fileRemoved', 'partsRemoved'])),
+      [{ fileRemoved: true, partsRemoved: false }],
+    )
+    assert.equal(await h.store.getTask('A'), undefined)
+    assert.equal(rig.target.exists, false)
+    const parts = rig.directory.dir(partsName('A'))
+    assert.ok(parts, 'the parts directory stays')
+    assert.equal(parts.handle.name, partsName('A'))
+    assert.ok(partsName('A').endsWith(CONSTANTS.PARTS_DIR_SUFFIX))
+    // 目录里的分块文件删掉了，只留下删不掉的那个子目录
+    assert.deepEqual([...parts.files.keys()], [])
+    assert.deepEqual([...parts.directories.keys()], ['stuck'])
+    await microtasks()
+    assert.equal(h.locks.held(lockName('A')), false)
+  })
+
+  // TC-110
+  it('only a chunked direct record reports partsRemoved, in the event and in the reply', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h, { id: 'chunked' })
+    await seedChunked(h, rig, {
+      id: 'chunked',
+      fileSize: 2500,
+      mergedSize: 1000,
+      written: [{ start: 0, end: 999 }],
+    })
+    // 单文件直写：第一批里只有记录能直接构造，这里只需要一条记录
+    const single = createFakeFile({ exists: false })
+    await h.store.apply({
+      putTask: {
+        ...newRecord('single'),
+        fileHandle: single.handle,
+        fileSize: 2500,
+        mergedSize: 1000,
+        writeMode: 'direct',
+        directLayout: 'single-file',
+        written: [{ start: 0, end: 999 }],
+      },
+    })
+    const buffered = createFakeFile({ exists: false })
+    await seed(h, {
+      id: 'buffered',
+      fileSize: 2500,
+      fileHandle: buffered.handle,
+    })
+
+    for (const id of ['chunked', 'single', 'buffered']) {
+      const reply = await h.replyTo(h.send({ type: 'cancel', id }))
+      const event = h.events(id, 'cancelled')[0]
+      assert.ok(event, `a cancelled event was expected for ${id}`)
+      if (id === 'chunked') {
+        assert.deepEqual(reply.result, {
+          fileRemoved: false,
+          partsRemoved: true,
+        })
+        assert.deepEqual(pick(event, ['fileRemoved', 'partsRemoved']), {
+          fileRemoved: false,
+          partsRemoved: true,
+        })
+      } else {
+        assert.deepEqual(reply.result, { fileRemoved: false })
+        assert.equal('partsRemoved' in event, false)
+        assert.equal(
+          'partsRemoved' in /** @type {object} */ (reply.result),
+          false,
+        )
+      }
+      assert.equal(await h.store.getTask(id), undefined)
+    }
+  })
+
+  /** 整个文件的三段已提交范围，覆盖 [0, 2500) */
+  const ALL = [
+    { start: 0, end: 999 },
+    { start: 1000, end: 1999 },
+    { start: 2000, end: 2499 },
+  ]
+
+  /**
+   * 摆出一条「拼接已完成」的分块直写记录：范围齐了、带 `assembled` 标记、目标文件完整、分块文件都在。
+   *
+   * @param {Harness} h
+   * @param {ChunkedRig} rig
+   */
+  async function seedAssembled(h, rig) {
+    rig.target.content = contentOf(2500)
+    rig.part(0, 1000)
+    rig.part(1, 1000)
+    rig.part(2, 500)
+    await seedChunked(h, rig, {
+      fileSize: 2500,
+      mergedSize: 2500,
+      written: ALL.map((range) => ({ ...range })),
+      assembled: true,
+    })
+  }
+
+  // TC-111
+  it('list does not touch a record whose ranges are complete but whose assembly has not finished', async () => {
+    // ① 占位文件 ② overwrite：目录里有同样大小的同名旧文件（目标文件不归本库所有）
+    for (const overwrite of [false, true]) {
+      const h = createHarness()
+      const fresh = contentOf(2500)
+      const old = overwrite
+        ? new Uint8Array(2500).fill(0x5a)
+        : new Uint8Array(0)
+      const rig = createChunkedRig(h, { content: old })
+      h.serve('a', fresh)
+      // 范围齐了，拼接停在 createWritable 上
+      const hold = rig.target.hold('createWritable')
+      let atAssembly = false
+      hold.entered.then(() => {
+        atAssembly = true
+      })
+      await h.start(rig.task({ fileSize: 2500, owned: !overwrite }))
+      await h.until(() => atAssembly)
+
+      const requestId = h.send({ type: 'pause', id: 'A' })
+      hold.release()
+      const ended = await h.terminal('A')
+      assert.deepEqual(
+        [ended.type, ended.reason],
+        ['paused', 'user'],
+        `overwrite ${overwrite}`,
+      )
+      await resultOf(await h.replyTo(requestId))
+
+      // 记录与分块目录都还在，照常进应答（不带 assembled）
+      const listed = resultOf(await h.replyTo(h.send({ type: 'list' })))
+      assert.deepEqual(
+        listed.map((/** @type {TaskInfo} */ info) => [
+          info.id,
+          info.assembled,
+          info.loaded,
+          info.savedSize,
+        ]),
+        [['A', false, 2500, 2500]],
+      )
+      assert.ok(await h.store.getTask('A'))
+      assert.ok(rig.parts, 'the parts directory stays')
+      assert.deepEqual([...rig.parts.files.keys()].sort(), [
+        'part-0',
+        'part-1',
+        'part-2',
+      ])
+      // 目标文件没被碰：拼接流被中止，没有 close
+      sameBytes(rig.target.content, old)
+      assert.equal(rig.target.log().includes('close'), false)
+
+      // 续传：不发任何请求，直接重新拼接；overwrite 的任务此时目标文件才是新内容
+      const resumed = h.serve('b', fresh)
+      await h.start(rig.task({ url: 'b', fileSize: 2500, owned: !overwrite }))
+      assert.equal(
+        (await h.until(() => terminalsOf(h, 'A')[1])).type,
+        'completed',
+      )
+      assert.equal(resumed.requests.length, 0)
+      sameBytes(rig.target.content, fresh)
+      assert.equal(await h.store.getTask('A'), undefined)
+    }
+  })
+
+  // TC-112
+  it('list removes an assembled record together with its parts directory, and leaves it out of the answer', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    await seedAssembled(h, rig)
+
+    const listed = resultOf(await h.replyTo(h.send({ type: 'list' })))
+
+    assert.deepEqual(listed, [])
+    assert.equal(await h.store.getTask('A'), undefined)
+    assert.equal(rig.directory.dir(partsName('A')), undefined)
+    // 只删记录与分块目录，目标文件不动：list 只读了它的大小
+    assert.deepEqual(rig.target.log(), ['getFile'])
+    sameBytes(rig.target.content, contentOf(2500))
+  })
+
+  // TC-113
+  it('list keeps an assembled record whose parts directory cannot be removed, and still lists it', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    await seedAssembled(h, rig)
+    rig.parts?.addDirectory('stuck')
+
+    const listed = resultOf(await h.replyTo(h.send({ type: 'list' })))
+
+    assert.deepEqual(
+      listed.map((/** @type {TaskInfo} */ info) =>
+        pick(info, ['id', 'assembled', 'loaded', 'savedSize', 'fileSize']),
+      ),
+      [
+        {
+          id: 'A',
+          assembled: true,
+          loaded: 2500,
+          savedSize: 2500,
+          fileSize: 2500,
+        },
+      ],
+    )
+    assert.equal((await h.store.getTask('A'))?.assembled, true)
+    // 分块文件删掉了，目录因为子目录留着
+    assert.deepEqual([...(rig.parts?.files.keys() ?? [])], [])
+    assert.deepEqual([...(rig.parts?.directories.keys() ?? [])], ['stuck'])
+    // 下一次 list 照旧再试
+    assert.equal(resultOf(await h.replyTo(h.send({ type: 'list' }))).length, 1)
+    assert.ok(await h.store.getTask('A'))
+  })
+
+  // TC-133
+  it('list retries an assembled record it could not clean: once the blocker is gone the record disappears', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    await seedAssembled(h, rig)
+    rig.parts?.addDirectory('stuck')
+
+    // 第一次：删不掉子目录，记录仍在应答里
+    assert.equal(resultOf(await h.replyTo(h.send({ type: 'list' }))).length, 1)
+    assert.ok(await h.store.getTask('A'))
+    // 本页面会话还持有目录权限，脚本随后删掉了子目录
+    await /** @type {FakeDirectory} */ (rig.parts).handle.removeEntry('stuck')
+
+    // 第二次：删干净，记录消失
+    assert.deepEqual(resultOf(await h.replyTo(h.send({ type: 'list' }))), [])
+    assert.equal(await h.store.getTask('A'), undefined)
+    assert.equal(rig.directory.dir(partsName('A')), undefined)
+    sameBytes(rig.target.content, contentOf(2500))
+  })
+
+  // TC-114
+  it('assembled is false on every record except a chunked one whose assembly finished', async () => {
+    const h = createHarness()
+    // 范围齐了而没有标记的分块直写记录
+    const rig = createChunkedRig(h, { id: 'complete' })
+    await seedChunked(h, rig, {
+      id: 'complete',
+      fileSize: 2500,
+      mergedSize: 2500,
+      written: ALL.map((range) => ({ ...range })),
+    })
+    // 缓冲写盘：没下完的记录才进 list 的应答
+    const bufferedFile = createFakeFile()
+    await seed(h, {
+      id: 'buffered',
+      fileSize: 2500,
+      fileHandle: bufferedFile.handle,
+      chunks: [piece(0, 1000)],
+    })
+    // 单文件直写
+    const singleFile = createFakeFile()
+    await h.store.apply({
+      putTask: {
+        ...newRecord('single'),
+        fileHandle: singleFile.handle,
+        fileSize: 2500,
+        mergedSize: 1000,
+        writeMode: 'direct',
+        directLayout: 'single-file',
+        written: [{ start: 0, end: 999 }],
+      },
+    })
+
+    const listed = resultOf(await h.replyTo(h.send({ type: 'list' })))
+
+    assert.deepEqual(
+      listed.map((/** @type {TaskInfo} */ info) => [
+        info.id,
+        info.writeMode,
+        info.directLayout,
+        info.assembled,
+      ]),
+      [
+        ['buffered', 'buffered', null, false],
+        ['complete', 'direct', 'chunked', false],
+        ['single', 'direct', 'single-file', false],
+      ],
+    )
+    for (const id of ['complete', 'buffered', 'single']) {
+      const got = /** @type {GetResult} */ (
+        resultOf(await h.replyTo(h.send({ type: 'get', id })))
+      )
+      assert.equal(got.task.assembled, false)
+    }
+  })
+
+  // TC-115
+  it('list keeps an assembled record whose target was changed afterwards, and resuming it assembles again', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    await seedAssembled(h, rig)
+    // 目标文件被外部截短
+    rig.target.content = contentOf(2500).subarray(0, 100)
+
+    // 不算残留，照常进应答
+    assert.equal(resultOf(await h.replyTo(h.send({ type: 'list' }))).length, 1)
+    assert.ok(await h.store.getTask('A'))
+
+    // 续传：重新拼接
+    const server = h.serve('a', contentOf(2500))
+    await h.start(rig.task({ fileSize: 2500 }))
+    assert.equal((await h.terminal('A')).type, 'completed')
+    assert.equal(server.requests.length, 0)
+    assert.ok(rig.target.log().includes('createWritable'))
+    sameBytes(rig.target.content, contentOf(2500))
+    assert.equal(await h.store.getTask('A'), undefined)
+    assert.equal(rig.directory.dir(partsName('A')), undefined)
+  })
+
+  // TC-116
+  it('ends completed with the record kept when the parts directory cannot be removed after assembling', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    const content = contentOf(2500)
+    // 分块目录已经存在（比如上一次运行留下的），里面有一个删不掉的子目录
+    rig.directory.addDirectory(partsName('A')).addDirectory('stuck')
+    const server = h.serve('a', content)
+
+    await h.start(rig.task({ fileSize: 2500 }))
+    const done = await h.terminal('A')
+
+    assert.equal(done.type, 'completed')
+    sameBytes(rig.target.content, content)
+    assert.deepEqual(
+      pick(done.task, ['mergedSize', 'loaded', 'savedSize', 'assembled']),
+      { mergedSize: 2500, loaded: 2500, savedSize: 2500, assembled: true },
+    )
+    // complete() 不删记录：它带着 assembled 留给 list 重试
+    const stored = await h.store.getTask('A')
+    assert.ok(stored, 'the record is kept')
+    assert.deepEqual(
+      pick(stored, ['assembled', 'owned', 'mergedSize', 'fileSize']),
+      { assembled: true, owned: true, mergedSize: 2500, fileSize: 2500 },
+    )
+    // 三段相接的范围在提交时整理成了一段
+    assert.deepEqual(stored.written, [{ start: 0, end: 2499 }])
+    // 分块文件删掉了，目录因为子目录留着
+    const parts = rig.directory.dir(partsName('A'))
+    assert.ok(parts)
+    assert.deepEqual([...parts.files.keys()], [])
+    assert.deepEqual([...parts.directories.keys()], ['stuck'])
+    assert.deepEqual(
+      terminalsOf(h, 'A').map((event) => event.type),
+      ['completed'],
+    )
+    assert.equal(server.requests.length, 3)
+  })
+
+  // TC-131
+  it('resuming an assembled record only removes the parts directory: no request, no assembly, no verification', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    await seedAssembled(h, rig)
+    rig.parts?.addDirectory('stuck')
+    const partFiles = [...(rig.parts?.files.values() ?? [])]
+    const before = rig.target.content
+    const server = h.serve('a', contentOf(2500))
+
+    await h.start(rig.task({ fileSize: 2500 }))
+
+    assert.equal((await h.terminal('A')).type, 'completed')
+    assert.equal(server.requests.length, 0)
+    assert.equal(rig.target.log().includes('createWritable'), false)
+    // 不校验分块：没有读过任何分块文件
+    for (const file of partFiles) {
+      assert.equal(file.log().includes('getFile'), false)
+    }
+    sameBytes(rig.target.content, before)
+    // 分块目录没删干净，记录留着
+    assert.equal((await h.store.getTask('A'))?.assembled, true)
+
+    // 障碍清除之后再续传一次：分块目录删掉、记录被删，目标文件保留
+    await /** @type {FakeDirectory} */ (rig.parts).handle.removeEntry('stuck')
+    await h.start(rig.task({ fileSize: 2500 }))
+    assert.equal(
+      (await h.until(() => terminalsOf(h, 'A')[1])).type,
+      'completed',
+    )
+    assert.equal(server.requests.length, 0)
+    assert.equal(rig.target.log().includes('createWritable'), false)
+    assert.equal(await h.store.getTask('A'), undefined)
+    assert.equal(rig.directory.dir(partsName('A')), undefined)
+    sameBytes(rig.target.content, before)
+  })
+
+  // TC-132
+  it('cancel on an assembled record removes the complete target unless removeFile is false; the parts directory goes either way', async () => {
+    // removeFile 没传时管理器按记录的 owned（为真）发 removeFile: true
+    for (const removeFile of [true, false]) {
+      const h = createHarness()
+      const rig = createChunkedRig(h)
+      await seedAssembled(h, rig)
+      const before = rig.target.content
+
+      const reply = await h.replyTo(
+        h.send({ type: 'cancel', id: 'A', removeFile }),
+      )
+
+      assert.deepEqual(
+        reply.result,
+        { fileRemoved: removeFile, partsRemoved: true },
+        `removeFile ${removeFile}`,
+      )
+      assert.equal(rig.target.exists, !removeFile)
+      if (!removeFile) sameBytes(rig.target.content, before)
+      assert.equal(await h.store.getTask('A'), undefined)
+      assert.equal(rig.directory.dir(partsName('A')), undefined)
+    }
+  })
+
+  // TC-135
+  it('get reports the write mode, the layout and the handles of a direct record, and its written ranges as chunks', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    await seedChunked(h, rig, {
+      fileSize: 2500,
+      mergedSize: 1000,
+      updatedAt: 9,
+      written: [
+        { start: 0, end: 999 },
+        { start: 2000, end: 2499 },
+      ],
+    })
+
+    const got = /** @type {GetResult} */ (
+      resultOf(await h.replyTo(h.send({ type: 'get', id: 'A' })))
+    )
+
+    assert.equal(got.task.fileHandle, rig.target.handle)
+    assert.equal(got.task.directoryHandle, rig.directory.handle)
+    assert.equal(got.task.partsName, partsName('A'))
+    assert.deepEqual(
+      pick(got.task, ['writeMode', 'directLayout', 'owned', 'savedSize']),
+      {
+        writeMode: 'direct',
+        directLayout: 'chunked',
+        owned: false,
+        savedSize: 1500,
+      },
+    )
+    // 只有位置，不带 blob；时间取记录的 updatedAt
+    assert.deepEqual(got.chunks, [
+      { start: 0, end: 999, updatedAt: 9 },
+      { start: 2000, end: 2499, updatedAt: 9 },
+    ])
+    assert.equal('blob' in got.chunks[0], false)
+
+    // 缓冲写盘的应答不变：没有那两个键，chunks 是分片的位置
+    const file = createFakeFile()
+    await seed(h, {
+      id: 'B',
+      fileSize: 2500,
+      updatedAt: 6,
+      fileHandle: file.handle,
+      chunks: [piece(1000, 500, 4)],
+    })
+    const other = /** @type {GetResult} */ (
+      resultOf(await h.replyTo(h.send({ type: 'get', id: 'B' })))
+    )
+    assert.equal('directoryHandle' in other.task, false)
+    assert.equal('partsName' in other.task, false)
+    assert.deepEqual(
+      pick(other.task, ['writeMode', 'directLayout', 'loaded', 'savedSize']),
+      {
+        writeMode: 'buffered',
+        directLayout: null,
+        loaded: 500,
+        savedSize: 500,
+      },
+    )
+    assert.deepEqual(other.chunks, [{ start: 1000, end: 1499, updatedAt: 4 }])
+  })
+
+  /**
+   * 跑出「写入失败」的现场（TC-117、TC-125、TC-129 共用）。服务器截短到 600：窗口 0、窗口 2 和窗口 1 靠前的
+   * 一段已提交，窗口 1 里的 [1600,1799] 写进了流还没提交，同批还有一个请求停在在途；接着 [1800,1999] 的
+   * `write()` 失败（磁盘满）。
+   *
+   * @param {Harness} h
+   * @returns {Promise<{ rig: ChunkedRig, server: ReturnType<typeof createFakeServer>, content: Uint8Array, done: WorkerEventMessage, last: TaskInfo | undefined, stamps: RunStamps }>}
+   */
+  async function runWriteFailure(h) {
+    const rig = createChunkedRig(h)
+    const content = contentOf(2500)
+    /** @type {FakeServerOptions} */
+    const options = { maxRange: 600 }
+    const server = createFakeServer(content, options)
+    h.mount('a', server.fetch)
+    const stamps = stampRun(h, 'A')
+    /** @type {TaskInfo | undefined} */
+    let last
+    let armed = false
+    h.watch((message) => {
+      if (message.type === 'progress' && message.id === 'A' && message.task) {
+        last = message.task
+      }
+      if (
+        armed ||
+        message.type !== 'progress' ||
+        message.id !== 'A' ||
+        message.task?.mergedSize !== 600
+      ) {
+        return
+      }
+      // 批末 checkpoint 把 [0,599]、[1000,1599] 也提交了：接着让 part-1 里位置 800 起的 write() 失败，
+      // 并让下一批里起点 600 的请求停在在途
+      armed = true
+      const part1 = /** @type {FakeFile} */ (rig.parts?.file('part-1'))
+      part1.failWhen = (method, args) =>
+        method === 'write' && /** @type {any} */ (args[0]).position >= 800
+          ? new Error('disk full')
+          : undefined
+      options.stallStarts = [600]
+    })
+
+    await h.start(rig.task({ fileSize: 2500 }))
+    const done = await h.terminal('A')
+    assert.equal(armed, true, 'the run was expected to commit before failing')
+    return { rig, server, content, done, last, stamps }
+  }
+
+  // TC-117、TC-129
+  it('a failed write aborts the rest of the batch and ends the run as paused(ERR_WRITE_FAILED); committed ranges are not downloaded again', async () => {
+    const h = createHarness()
+    const { rig, server, content, done, stamps } = await runWriteFailure(h)
+
+    assert.deepEqual([done.type, done.reason], ['paused', 'error'])
+    assert.equal(done.error?.code, 'ERR_WRITE_FAILED')
+    // 同批其余请求被中止：第二批里停在在途的那个。而且是当场中止（归入 aborting），不是等它空闲超时
+    const inFlight = server.requests.find((request) => request.start === 600)
+    assert.equal(inFlight?.signal.aborted, true)
+    assert.ok(
+      stamps.endedAt - (inFlight?.at ?? 0) < (OPTIONS.idleTimeoutMs ?? 0),
+      `the batch was expected to end right away, not after the idle timeout (issued at ${inFlight?.at}, ended at ${stamps.endedAt})`,
+    )
+    assert.deepEqual(h.memory.task('A')?.written, [
+      { start: 0, end: 599 },
+      { start: 1000, end: 1599 },
+      { start: 2000, end: 2499 },
+    ])
+    // 出错的流被中止并等到结束
+    assert.equal(rig.directory.openStreams(), 0)
+
+    // 同一个 Worker 里立刻续传：分块文件打得开（没有流留着，I8），只请求没提交的范围，作废的 [1600,1799] 在其中
+    const resumed = h.serve('b', content)
+    await h.start(rig.task({ url: 'b', fileSize: 2500 }))
+    assert.equal(
+      (await h.until(() => terminalsOf(h, 'A')[1])).type,
+      'completed',
+    )
+    assert.deepEqual(starts(resumed.requests), [
+      [600, 999],
+      [1600, 1999],
+    ])
+    sameBytes(rig.target.content, content)
+  })
+
+  // 方案 3.8「批后的分叉」：直接写盘没有东西可腾，outcome.aborting 直接抛出
+  it('a storage failure on the probing chunk ends the run as paused(ERR_STORAGE) without ever flushing the target', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    const content = contentOf(2500)
+    h.serve('a', content)
+    // 大小未知：第 1 次 apply 是 prepare 写记录，第 2 次是探测那一片确定大小的落库。写入端还没见过分片
+    h.memory.failApplies.add(h.memory.applies.length + 2)
+
+    await h.start(rig.task())
+    const done = await h.terminal('A')
+
+    assert.deepEqual([done.type, done.reason], ['paused', 'error'])
+    assert.equal(done.error?.code, 'ERR_STORAGE')
+    // 落库失败时内存不动：大小仍未知
+    assert.equal(done.task?.fileSize, null)
+    // 不走缓冲写盘的批末合并：目标文件一下都没碰（那会把它整体替换成空文件），分块文件也没建
+    assert.deepEqual(rig.target.log(), [])
+    assert.deepEqual([...(rig.parts?.files.keys() ?? [])], [])
+    assert.equal(rig.directory.openStreams(), 0)
+
+    // 续传照常完成
+    const resumed = h.serve('b', content)
+    await h.start(rig.task({ url: 'b' }))
+    assert.equal(
+      (await h.until(() => terminalsOf(h, 'A')[1])).type,
+      'completed',
+    )
+    assert.deepEqual(starts(resumed.requests), [
+      [0, 999],
+      [1000, 1999],
+      [2000, 2499],
+    ])
+    sameBytes(rig.target.content, content)
+  })
+
+  // TC-125
+  it('after a failed write the paused event and the pause reply leave the lost segment out, below the last progress', async () => {
+    const h = createHarness()
+    const { rig, content, done, last } = await runWriteFailure(h)
+
+    // 失败前最后一次 progress：[1600,1799] 已经算进 loaded
+    assert.deepEqual(sizesOf(last), {
+      mergedSize: 600,
+      bufferedSize: 1300,
+      loaded: 1900,
+      savedSize: 1700,
+    })
+    // 事件里的快照不含丢失的段：loaded 回到 1700，小于最后一次 progress
+    assert.deepEqual(sizesOf(done.task), {
+      mergedSize: 600,
+      bufferedSize: 1100,
+      loaded: 1700,
+      savedSize: 1700,
+    })
+    assert.ok((done.task?.loaded ?? 0) < (last?.loaded ?? 0))
+    // pause() 的应答里是同一份快照
+    const reply = resultOf(await h.replyTo(h.send({ type: 'pause', id: 'A' })))
+    assert.deepEqual(sizesOf(reply.task), sizesOf(done.task))
+
+    // 续传：丢失的那一段被重新请求，内容逐字节正确
+    const resumed = h.serve('b', content)
+    await h.start(rig.task({ url: 'b', fileSize: 2500 }))
+    assert.equal(
+      (await h.until(() => terminalsOf(h, 'A')[1])).type,
+      'completed',
+    )
+    assert.deepEqual(starts(resumed.requests), [
+      [600, 999],
+      [1600, 1999],
+    ])
+    sameBytes(rig.target.content, content)
+  })
+
+  // TC-118
+  it('a commit that cannot be stored ends the run as paused(ERR_STORAGE); what the final commit makes up is not downloaded again', async () => {
+    // ① 结束时的补落库成功 ② 补落库也失败
+    for (const madeUp of [true, false]) {
+      const h = createHarness()
+      const rig = createChunkedRig(h)
+      const content = contentOf(2000)
+      h.serve('a', content)
+      // 第 1 次 apply 是 prepare 写记录，第 2 次是窗口 0 写满之后的提交
+      h.memory.failApplies.add(h.memory.applies.length + 2)
+      if (!madeUp) h.memory.failApplies.add(h.memory.applies.length + 3)
+
+      await h.start(rig.task({ fileSize: 2000 }), { ...OPTIONS, parallel: 1 })
+      const done = await h.terminal('A')
+
+      assert.deepEqual(
+        [done.type, done.reason],
+        ['paused', 'error'],
+        `madeUp ${madeUp}`,
+      )
+      assert.equal(done.error?.code, 'ERR_STORAGE')
+      assert.deepEqual(
+        sizesOf(done.task),
+        madeUp
+          ? { mergedSize: 1000, bufferedSize: 0, loaded: 1000, savedSize: 1000 }
+          : { mergedSize: 0, bufferedSize: 1000, loaded: 1000, savedSize: 0 },
+        `madeUp ${madeUp}`,
+      )
+      assert.equal(rig.directory.openStreams(), 0)
+
+      // 续传：补上了就只请求缺的，没补上的重下；内容都正确
+      const resumed = h.serve('b', content)
+      await h.start(rig.task({ url: 'b', fileSize: 2000 }), {
+        ...OPTIONS,
+        parallel: 1,
+      })
+      assert.equal(
+        (await h.until(() => terminalsOf(h, 'A')[1])).type,
+        'completed',
+        `madeUp ${madeUp}`,
+      )
+      assert.deepEqual(
+        starts(resumed.requests),
+        madeUp
+          ? [[1000, 1999]]
+          : [
+              [0, 999],
+              [1000, 1999],
+            ],
+        `madeUp ${madeUp}`,
+      )
+      sameBytes(rig.target.content, content)
+    }
+  })
+
+  // TC-119
+  it('a range that keeps failing at the front does not let the uncommitted bytes grow past one window, and the budget ends the run as paused(ERR_CHUNK_FAILED)', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    // 服务器截短到 500，起点 0 的请求始终回 500
+    const server = h.serve('a', contentOf(3000), {
+      failStarts: [0],
+      maxRange: 500,
+    })
+    /** @type {TaskInfo[]} */
+    const seen = []
+    h.watch((message) => {
+      if (message.type === 'progress' && message.id === 'A' && message.task) {
+        seen.push(message.task)
+      }
+    })
+
+    await h.start(rig.task({ fileSize: 3000 }), BUDGET)
+    const done = await h.terminal('A')
+
+    assert.deepEqual([done.type, done.reason], ['paused', 'error'])
+    assert.deepEqual(pick(done.error, ['code', 'httpStatus']), {
+      code: 'ERR_CHUNK_FAILED',
+      httpStatus: 500,
+    })
+    // 全程没有进入缺口优先：批的大小照常。按发出时刻数不同的起点（区间内的重试与下一批的第一个请求
+    // 可能落在同一个假时刻上，不另算）
+    const startsAt = (/** @type {number} */ start) => {
+      const at = server.requests.find((request) => request.start === start)?.at
+      return new Set(
+        server.requests
+          .filter((request) => request.at === at)
+          .map((request) => request.start),
+      ).size
+    }
+    assert.deepEqual([startsAt(1000), startsAt(500), startsAt(2500)], [3, 3, 2])
+    // 未提交的字节始终不到一个窗口
+    for (const info of [...seen, /** @type {TaskInfo} */ (done.task)]) {
+      assert.ok(info.loaded - info.savedSize <= 1000)
+      assert.ok(info.savedSize <= info.loaded)
+    }
+    // 靠后的范围都已提交、保留在 savedSize 里；起点 0 的那一片一次都没成功。运行结束时的提交把窗口 0 里
+    // 唯一到了的 [500,999] 也提交了，所以 savedSize 追上了 loaded，而连续前缀仍是 0
+    assert.deepEqual(sizesOf(done.task), {
+      mergedSize: 0,
+      bufferedSize: 2500,
+      loaded: 2500,
+      savedSize: 2500,
+    })
+    assert.deepEqual(h.memory.task('A')?.written, [{ start: 500, end: 2999 }])
+    assert.equal(rig.directory.openStreams(), 0)
+  })
+
+  // TC-120
+  it('a range that straddles a window boundary is cut at the boundary and the file still comes out byte for byte', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    const content = contentOf(2500)
+    // 服务器截短到 700：之后按 700 规划，请求 [700,1399] 跨过窗口边界 1000
+    const server = h.serve('a', content, { maxRange: 700 })
+    const partsFiles = watchParts(h, rig)
+    /** @type {{ info: TaskInfo, stored: TaskRecord | undefined }[]} */
+    const seen = []
+    h.watch((message) => {
+      if (message.type === 'progress' && message.id === 'A' && message.task) {
+        seen.push({ info: message.task, stored: h.memory.task('A') })
+      }
+    })
+
+    await h.start(rig.task({ fileSize: 2500 }), { ...OPTIONS, parallel: 1 })
+    assert.equal((await h.terminal('A')).type, 'completed')
+
+    assert.deepEqual(starts(server.requests), [
+      [0, 999],
+      [700, 1399],
+      [1400, 2099],
+      [2100, 2499],
+    ])
+    sameBytes(rig.target.content, content)
+    // 跨窗口的片在边界上切开：part-1 先收到 [1000,1399]（位置 0），再收到 [1400,1999]（位置 400）
+    const writes = (/** @type {string} */ name) =>
+      (partsFiles.get(name)?.calls ?? [])
+        .filter((call) => call.method === 'write')
+        .map((call) => {
+          const params = /** @type {any} */ (call.args[0])
+          return [params.position, params.data.size]
+        })
+    assert.deepEqual(writes('part-0'), [
+      [0, 700],
+      [700, 300],
+    ])
+    assert.deepEqual(writes('part-1'), [
+      [0, 400],
+      [400, 600],
+    ])
+    assert.deepEqual(writes('part-2'), [
+      [0, 100],
+      [100, 400],
+    ])
+    // 每个快照：loaded 是已接收的字节，savedSize 是已提交的；[0,699] 收到时窗口 0 没写满，不提交，
+    // updatedAt 也就不刷新（取记录上的值）
+    assert.deepEqual(
+      seen.map(({ info }) => sizesOf(info)),
+      [
+        { mergedSize: 0, bufferedSize: 0, loaded: 0, savedSize: 0 },
+        { mergedSize: 0, bufferedSize: 700, loaded: 700, savedSize: 0 },
+        { mergedSize: 1000, bufferedSize: 400, loaded: 1400, savedSize: 1000 },
+        { mergedSize: 2000, bufferedSize: 100, loaded: 2100, savedSize: 2000 },
+        { mergedSize: 2500, bufferedSize: 0, loaded: 2500, savedSize: 2500 },
+      ],
+    )
+    assert.equal(seen[1].info.updatedAt, seen[0].info.updatedAt)
+    for (const { info, stored } of seen) {
+      assert.equal(info.mergedSize, prefixLength(stored?.written ?? []))
+      assert.equal(info.savedSize, coveredSize(stored?.written ?? []))
+      assert.equal(info.updatedAt, stored?.updatedAt)
+    }
+  })
+
+  // TC-121
+  it('a 0-byte file: completed, an empty target, no parts directory left, no request', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    const server = h.serve('a', contentOf(0))
+
+    await h.start(rig.task({ fileSize: 0 }))
+    const done = await h.terminal('A')
+
+    assert.equal(done.type, 'completed')
+    assert.equal(server.requests.length, 0)
+    assert.equal(rig.target.exists, true)
+    assert.equal(rig.target.size, 0)
+    assert.equal(rig.directory.dir(partsName('A')), undefined)
+    assert.equal(await h.store.getTask('A'), undefined)
+    assert.equal(done.task?.assembled, true)
+  })
+
+  // TC-122
+  it('overwriting an existing file: a cancel before the assembly leaves the original bytes alone', async () => {
+    const h = createHarness()
+    const old = new Uint8Array(2500).fill(0x5a)
+    const rig = createChunkedRig(h, { content: old })
+    // 窗口 0、窗口 1 已提交，窗口 2 的请求停在在途
+    const server = h.serve('a', contentOf(2500), { stallStarts: [2000] })
+    await h.start(rig.task({ fileSize: 2500, owned: false }))
+    await h.until(() => server.requests.length === 3)
+
+    // 管理器按记录的 owned（拼接完成之前是假）发 removeFile: false；这里不传，效果相同
+    const reply = await h.replyTo(h.send({ type: 'cancel', id: 'A' }))
+
+    assert.deepEqual(reply.result, { fileRemoved: false, partsRemoved: true })
+    // 原文件内容逐字节不变
+    sameBytes(rig.target.content, old)
+    assert.deepEqual(rig.target.log(), [])
+    assert.equal(await h.store.getTask('A'), undefined)
+    assert.equal(rig.directory.dir(partsName('A')), undefined)
+  })
+
+  // TC-123
+  it('cancel or pause arriving during the assembly', async () => {
+    // ① cancel：拼接流 abort()，按删除规则处理 ② pause：目标文件没被碰，续传时直接重新拼接
+    for (const command of ['cancel', 'pause']) {
+      const h = createHarness()
+      const rig = createChunkedRig(h)
+      const content = contentOf(2500)
+      h.serve('a', content)
+      // 范围齐了，拼接停在 createWritable 上（流还没有 close()）
+      const hold = rig.target.hold('createWritable')
+      let atAssembly = false
+      hold.entered.then(() => {
+        atAssembly = true
+      })
+      await h.start(rig.task({ fileSize: 2500 }))
+      await h.until(() => atAssembly)
+
+      const requestId = h.send(
+        command === 'cancel'
+          ? { type: 'cancel', id: 'A', removeFile: true }
+          : { type: 'pause', id: 'A' },
+      )
+      hold.release()
+      const ended = await h.terminal('A')
+      const reply = resultOf(await h.replyTo(requestId))
+
+      // 拼接流被中止，没有写入、没有 close
+      assert.ok(rig.target.log().includes('abort'), command)
+      assert.equal(rig.target.log().includes('close'), false, command)
+      assert.equal(rig.target.log().includes('write'), false, command)
+      assert.equal(rig.directory.openStreams(), 0, command)
+
+      if (command === 'cancel') {
+        assert.equal(ended.type, 'cancelled')
+        assert.deepEqual(reply, { fileRemoved: true, partsRemoved: true })
+        assert.equal(rig.target.exists, false)
+        assert.equal(await h.store.getTask('A'), undefined)
+        assert.equal(rig.directory.dir(partsName('A')), undefined)
+      } else {
+        assert.deepEqual([ended.type, ended.reason], ['paused', 'user'])
+        assert.deepEqual(sizesOf(ended.task), {
+          mergedSize: 2500,
+          bufferedSize: 0,
+          loaded: 2500,
+          savedSize: 2500,
+        })
+        assert.deepEqual(reply.task, ended.task)
+        // 目标文件没被碰，分块完好
+        assert.equal(rig.target.size, 0)
+        assert.deepEqual([...(rig.parts?.files.keys() ?? [])].sort(), [
+          'part-0',
+          'part-1',
+          'part-2',
+        ])
+        assert.ok(await h.store.getTask('A'))
+
+        // 续传：不发任何请求，直接重新拼接
+        const resumed = h.serve('b', content)
+        await h.start(rig.task({ url: 'b', fileSize: 2500 }))
+        assert.equal(
+          (await h.until(() => terminalsOf(h, 'A')[1])).type,
+          'completed',
+        )
+        assert.equal(resumed.requests.length, 0)
+        sameBytes(rig.target.content, content)
+      }
+    }
+  })
+
+  // TC-124
+  it('a target file deleted from outside before the assembly is recreated by it', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    const content = contentOf(2500)
+    const server = h.serve('a', content)
+    const partsFiles = watchParts(h, rig)
+    // 三片都提交之后收尾校验会读 part-0 的大小：挂住它，那时删掉目标文件（占位文件）
+    let progress = 0
+    /** @type {import('./helpers/fake-fs.js').FakeFsHold | null} */
+    let gate = null
+    h.watch((message) => {
+      if (message.type !== 'progress' || message.id !== 'A') return
+      if (++progress === 4 && !gate) {
+        gate = /** @type {FakeFile} */ (partsFiles.get('part-0')).hold(
+          'getFile',
+        )
+      }
+    })
+
+    await h.start(rig.task({ fileSize: 2500 }))
+    await h.until(() => gate !== null)
+    const door = held(gate)
+    let entered = false
+    door.entered.then(() => {
+      entered = true
+    })
+    await h.until(() => entered)
+    assert.equal(rig.parts?.file('part-0')?.size, 1000)
+    rig.target.exists = false
+    door.release()
+    const done = await h.terminal('A')
+
+    assert.equal(done.type, 'completed')
+    assert.equal(server.requests.length, 3)
+    // 拼接用的 createWritable() 把它重新建了出来
+    assert.equal(rig.target.exists, true)
+    sameBytes(rig.target.content, content)
+  })
+
+  // TC-126
+  it('a write failure and the watchdog stall in the same batch: the paused event carries the write error, not ERR_CHUNK_FAILED', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    // 同批另两个请求停在在途
+    const server = h.serve('a', contentOf(2500), { stallStarts: [1000, 2000] })
+    // 初始进度之后挂住提交的那次落库：窗口 0 的流已经 close()，落库停在门口
+    let release = () => {}
+    let armed = false
+    h.watch((message) => {
+      if (armed || message.type !== 'progress' || message.id !== 'A') return
+      armed = true
+      release = h.holdStore(
+        'apply',
+        (/** @type {import('../src/types.js').StoreChanges} */ changes) =>
+          Boolean(changes.putTask && changes.putTask.fileSize === 2500),
+      )
+    })
+
+    await h.start(rig.task({ fileSize: 2500 }), BUDGET)
+    // 停滞预算用尽：看门狗以 stall 中止这次运行，同批在途的请求随之结束；第一片的入账还停在落库上
+    await h.until(
+      () => server.requests.length === 3 && server.requests[1].signal.aborted,
+    )
+    assert.deepEqual(
+      h.events('A', 'progress').map((event) => event.task?.mergedSize),
+      [0],
+    )
+    // 放行，而这次落库失败
+    h.memory.failApplies.add(h.memory.applies.length + 1)
+    release()
+    const done = await h.terminal('A')
+
+    // 写入端的错误排在看门狗之前：不被 lastError ?? ERR_CHUNK_FAILED 盖掉
+    assert.deepEqual([done.type, done.reason], ['paused', 'error'])
+    assert.equal(done.error?.code, 'ERR_STORAGE')
+    // 那一段 close() 成功了、在磁盘上；这次落库失败之后，结束时的补落库把它补进了 written
+    assert.deepEqual(sizesOf(done.task), {
+      mergedSize: 1000,
+      bufferedSize: 0,
+      loaded: 1000,
+      savedSize: 1000,
+    })
+    assert.equal(rig.directory.openStreams(), 0)
+  })
+
+  // TC-127
+  it('a user pause and a write failure in the same batch: the run ends as paused carrying the write error', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    const content = contentOf(3000)
+    h.serve('a', content)
+    // 第三片写进 part-2 时挂住 write()
+    const part2 = createFakeFile({ name: 'part-2' })
+    rig.directory.addDirectory(partsName('A')).onCreate = (name) =>
+      name === 'part-2' ? part2 : undefined
+    const hold = part2.hold('write')
+    let writing = false
+    hold.entered.then(() => {
+      writing = true
+    })
+
+    await h.start(rig.task({ fileSize: 3000 }))
+    await h.until(() => writing)
+    // 窗口 0、窗口 1 已提交；窗口 2 的那一片还卡在 write() 上，没有入账
+    assert.deepEqual(sizesOf(h.events('A', 'progress').at(-1)?.task), {
+      mergedSize: 2000,
+      bufferedSize: 0,
+      loaded: 2000,
+      savedSize: 2000,
+    })
+
+    // 暂停到达（同一批还没结束）；放行之后这一次提交的 close() 失败
+    const requestId = h.send({ type: 'pause', id: 'A' })
+    part2.fail.close = new Error('close failed')
+    hold.release()
+    const ended = await h.terminal('A')
+    const reply = resultOf(await h.replyTo(requestId))
+
+    // 用户原因的 paused 改成带错误的 paused
+    assert.deepEqual([ended.type, ended.reason], ['paused', 'error'])
+    assert.equal(ended.error?.code, 'ERR_WRITE_FAILED')
+    // 已提交的范围保留；作废的 [2000,2999] 不在快照里
+    assert.deepEqual(sizesOf(ended.task), {
+      mergedSize: 2000,
+      bufferedSize: 0,
+      loaded: 2000,
+      savedSize: 2000,
+    })
+    assert.deepEqual(reply.task, ended.task)
+    assert.deepEqual(h.memory.task('A')?.written, [{ start: 0, end: 1999 }])
+    assert.equal(rig.directory.openStreams(), 0)
+
+    // 续传：只重下作废的那一片
+    delete part2.fail.close
+    const resumed = h.serve('b', content)
+    await h.start(rig.task({ url: 'b', fileSize: 3000 }))
+    assert.equal(
+      (await h.until(() => terminalsOf(h, 'A')[1])).type,
+      'completed',
+    )
+    assert.deepEqual(starts(resumed.requests), [[2000, 2999]])
+    sameBytes(rig.target.content, content)
+  })
+
+  // TC-128
+  it('a commit failing on the way out cleans up: no stream stays open and the paused event carries the error', async () => {
+    // ① close() 失败 ② close() 成功而落库失败
+    for (const where of ['close', 'store']) {
+      const h = createHarness()
+      const rig = createChunkedRig(h)
+      const content = contentOf(2500)
+      // 窗口 0 已提交，窗口 1 里的 [1000,1199] 还在打开的流里，起点 1200 的请求停在在途
+      const server = h.serve('a', content, {
+        maxRange: 600,
+        stallStarts: [1200],
+      })
+      await h.start(rig.task({ fileSize: 2500 }), { ...OPTIONS, parallel: 1 })
+      await h.until(() => server.requests.length === 3)
+      const part1 = /** @type {FakeFile} */ (rig.parts?.file('part-1'))
+      if (where === 'close') {
+        part1.fail.close = new Error('close failed')
+      } else {
+        // 第 1 次 apply 是 prepare，第 2 次是窗口 0 的提交，第 3 次是结束时的提交
+        h.memory.failApplies.add(h.memory.applies.length + 1)
+      }
+
+      const requestId = h.send({ type: 'pause', id: 'A' })
+      const ended = await h.terminal('A')
+      const reply = resultOf(await h.replyTo(requestId))
+
+      assert.deepEqual([ended.type, ended.reason], ['paused', 'error'], where)
+      assert.equal(
+        ended.error?.code,
+        where === 'close' ? 'ERR_WRITE_FAILED' : 'ERR_STORAGE',
+        where,
+      )
+      // 没有留下打开的流；已提交的范围不变
+      assert.equal(rig.directory.openStreams(), 0, where)
+      assert.deepEqual(
+        h.memory.task('A')?.written,
+        [{ start: 0, end: 999 }],
+        where,
+      )
+      // close() 失败：那一段作废；落库失败：那一段还算已接收、但没保存
+      assert.deepEqual(
+        sizesOf(ended.task),
+        where === 'close'
+          ? { mergedSize: 1000, bufferedSize: 0, loaded: 1000, savedSize: 1000 }
+          : {
+              mergedSize: 1000,
+              bufferedSize: 200,
+              loaded: 1200,
+              savedSize: 1000,
+            },
+        where,
+      )
+      assert.deepEqual(reply.task, ended.task, where)
+
+      // 续传照常能进行
+      delete part1.fail.close
+      const resumed = h.serve('b', content)
+      await h.start(rig.task({ url: 'b', fileSize: 2500 }), {
+        ...OPTIONS,
+        parallel: 1,
+      })
+      assert.equal(
+        (await h.until(() => terminalsOf(h, 'A')[1])).type,
+        'completed',
+        where,
+      )
+      assert.deepEqual(
+        starts(resumed.requests),
+        [
+          [1000, 1999],
+          [2000, 2499],
+        ],
+        where,
+      )
+      sameBytes(rig.target.content, content)
+    }
+  })
+
+  // TC-130
+  it('a range found missing by the verification in finalize is requested again, and the run still completes in one go', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    const content = contentOf(2000)
+    await seedChunked(h, rig, {
+      fileSize: 2000,
+      mergedSize: 2000,
+      written: ALL.slice(0, 2).map((range) => ({ ...range })),
+    })
+    const part0 = rig.part(0, 1000)
+    const part1 = rig.part(1, 1000)
+    const server = h.serve('a', content)
+    // 初始进度发出时 open() 已经过去：挂住收尾校验读 part-0 的大小，那时把 part-1 截短
+    /** @type {import('./helpers/fake-fs.js').FakeFsHold | null} */
+    let gate = null
+    h.watch((message) => {
+      if (!gate && message.type === 'progress' && message.id === 'A') {
+        gate = part0.hold('getFile')
+      }
+    })
+
+    await h.start(rig.task({ fileSize: 2000 }))
+    await h.until(() => gate !== null)
+    const door = held(gate)
+    let entered = false
+    door.entered.then(() => {
+      entered = true
+    })
+    await h.until(() => entered)
+    part1.content = part1.content.subarray(0, 300)
+    door.release()
+    const done = await h.terminal('A')
+
+    assert.equal(done.type, 'completed')
+    // 丢掉的范围被重新请求（received 已同步，不空转），一次运行内完成
+    assert.deepEqual(starts(server.requests), [[1000, 1999]])
+    sameBytes(rig.target.content, content)
+    assert.equal(await h.store.getTask('A'), undefined)
+    assert.deepEqual(
+      terminalsOf(h, 'A').map((event) => event.type),
+      ['completed'],
+    )
+  })
+
+  // TC-134、变异三必做：persistChunk() 的重叠校验对直接写盘生效
+  it('the overlap check of persistChunk() also guards a direct record', async () => {
+    const h = createHarness()
+    const rig = createChunkedRig(h)
+    h.serve('a', contentOf(400))
+    const { record } = await prepare(h.store, rig.task({ fileSize: 400 }), {
+      defaults: OPTIONS,
+      now: h.clock.now,
+    })
+    record.written = [
+      { start: 0, end: 199 },
+      { start: 300, end: 399 },
+    ]
+    record.mergedSize = 200
+    await h.store.apply({ putTask: { ...record } })
+    record.received = record.written.map((range) => ({ ...range }))
+    // 只记调用的桩：这里测的是 persistChunk() 的校验，片在这一步就被拦下、到不了写入端
+    /** @type {[number, number][]} */
+    const accepted = []
+    const sink = /** @type {import('../src/types.js').Sink} */ (
+      /** @type {unknown} */ ({
+        open: async () => 0,
+        beforeBatch: async () => false,
+        accept: (/** @type {Chunk} */ piece) => {
+          accepted.push([piece.start, piece.end])
+          return Promise.resolve()
+        },
+        afterBatch: async () => ({
+          committed: 0,
+          reset: false,
+          progress: false,
+          done: false,
+          drain: false,
+        }),
+        finalize: async () => ({
+          committed: 0,
+          progress: false,
+          outcome: 'done',
+        }),
+        settle: async () => null,
+        reset: async () => {},
+        failure: null,
+      })
+    )
+    const persisted = () =>
+      pick(h.memory.task('A') ?? {}, [
+        'fileSize',
+        'mergedSize',
+        'written',
+        'updatedAt',
+      ])
+    const before = persisted()
+    const expected = [
+      { start: 0, end: 199 },
+      { start: 300, end: 399 },
+    ]
+
+    // 伸进右边那一段的、整个落在它里面的：都先过 withinBounds()（start 不小于 mergedSize），再被间隙判断拦下
+    for (const [start, end] of [
+      [250, 349],
+      [350, 399],
+    ]) {
+      await assert.rejects(
+        acceptChunk(
+          h.store,
+          record,
+          chunk(start, end - start + 1, 400),
+          h.clock.now,
+          sink,
+        ),
+        (/** @type {DownloadError} */ error) =>
+          error.code === 'ERR_BAD_RESPONSE' &&
+          /overlaps a chunk that is already buffered/.test(error.message),
+      )
+      assert.deepEqual(record.received, expected)
+      assert.deepEqual(persisted(), before)
+    }
+    assert.deepEqual(accepted, [])
+
+    // 对照：正好是空隙的那一片被接受，写入端的 accept 恰好被调到一次
+    await acceptChunk(h.store, record, chunk(200, 100, 400), h.clock.now, sink)
+    assert.deepEqual(accepted, [[200, 299]])
   })
 })
