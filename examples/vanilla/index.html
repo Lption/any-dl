@@ -3,12 +3,12 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>large-file-download-in-web 示例</title>
+    <title>any-dl 示例</title>
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
     <header class="page-head">
-      <h1>large-file-download-in-web 示例</h1>
+      <h1>any-dl 示例</h1>
       <p class="hint">
         只在 Chromium 116 及以上、localhost 或 HTTPS
         下工作。下载目录只在第一次下载时选一次。
@@ -21,8 +21,9 @@
       <section aria-labelledby="files-title">
         <h2 id="files-title">可下载文件</h2>
         <p class="hint">
-          地址栏上的故障参数（<code>throttle</code>、<code>failEvery</code>、<code>failRange</code>、<code>maxRange</code>、<code>stall</code>、<code>noRange</code>、<code>authFailFrom</code>）会原样附加到每个下载地址上，刷新页面后新的值生效。<code>maxStallMs</code>、<code>idleTimeoutMs</code>（毫秒）覆盖页面的默认值：停滞预算
-          10 秒，空闲超时沿用库的 30 秒。
+          地址栏上的故障参数（<code>throttle</code>、<code>failEvery</code>、<code>failRange</code>、<code>maxRange</code>、<code>stall</code>、<code>noRange</code>、<code>authFailFrom</code>）会原样附加到每个下载地址上，刷新页面后新的值生效。<code>maxStallMs</code>、<code>idleTimeoutMs</code>（毫秒）与<code>chunkSize</code>（字节数，分片大小）、<code>commitIntervalBytes</code>（字节数，另存为的下载未提交多少字节就落盘一次）覆盖页面的默认值：停滞预算
+          10 秒，空闲超时沿用库的 30 秒，不写时分片大小沿用库的 50 MiB、提交间隔
+          300 MiB。
         </p>
         <ul id="files" class="files">
           <li class="empty">正在读取文件列表…</li>
@@ -36,6 +37,10 @@
           <label>
             <input type="checkbox" id="opt-save-as" />
             使用『另存为』对话框
+          </label>
+          <label>
+            <input type="checkbox" id="opt-buffered" />
+            用缓冲写盘（先存 IndexedDB，再合并进文件）
           </label>
         </fieldset>
       </section>
@@ -52,7 +57,9 @@
       <!-- 原生确认框：确认按钮的点击是新的用户手势，随后申请删除文件的权限才拿得到 -->
       <form method="dialog">
         <p>
-          取消「<span id="cancel-name"></span>」会删除未完成的文件。确定取消吗？
+          取消「<span id="cancel-name"></span>」<span id="cancel-consequence"
+            >会删除未完成的文件。</span
+          >确定取消吗？
         </p>
         <menu>
           <li>

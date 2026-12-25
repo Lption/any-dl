@@ -110,6 +110,34 @@ function transact(db, scope, mode, body) {
   })
 }
 
+/**
+ * 任务记录落库的字段。前 10 个是第一期就有的；后 6 个是直接写盘加的，只在记录上有这个键时才写
+ * （`'writeMode' in record`）——缓冲写盘的记录不该多出值为 `undefined` 的键。
+ * `tests/helpers/memory-store.js` 的 `TASK_FIELDS` 与这里保持一致。
+ */
+const TASK_FIELDS = /** @type {(keyof import('../types.js').TaskRecord)[]} */ ([
+  'version',
+  'id',
+  'fileName',
+  'fileSize',
+  'chunkSize',
+  'fileHandle',
+  'owned',
+  'mergedSize',
+  'createdAt',
+  'updatedAt',
+])
+/** 有键才写的 6 个字段 */
+const OPTIONAL_TASK_FIELDS =
+  /** @type {(keyof import('../types.js').TaskRecord)[]} */ ([
+    'writeMode',
+    'directLayout',
+    'written',
+    'directoryHandle',
+    'partsName',
+    'assembled',
+  ])
+
 /** 升序比较用的字符串序，与 IndexedDB 的主键顺序一致 */
 function ascending(/** @type {string} */ a, /** @type {string} */ b) {
   return a < b ? -1 : a > b ? 1 : 0
@@ -214,21 +242,16 @@ export function createStore(db, { keyRange = globalThis.IDBKeyRange } = {}) {
           })
         }
         if (changes.putTask !== undefined) {
-          // 只写方案 3.3 列出的 10 个影响数据布局的字段：运行期附着的 `chunks`、调用方顺手挂在
-          // 记录对象上的其它字段（例如带签名的 `url`、`headers`）都不落库
+          // 只写白名单里的字段：运行期附着的 `chunks`、`received`、调用方顺手挂在记录对象上的其它字段
+          // （例如带签名的 `url`、`headers`）都不落库；6 个新字段有键才写
           const record = changes.putTask
-          tasks.put({
-            version: record.version,
-            id: record.id,
-            fileName: record.fileName,
-            fileSize: record.fileSize,
-            chunkSize: record.chunkSize,
-            fileHandle: record.fileHandle,
-            owned: record.owned,
-            mergedSize: record.mergedSize,
-            createdAt: record.createdAt,
-            updatedAt: record.updatedAt,
-          })
+          /** @type {Record<string, unknown>} */
+          const stored = {}
+          for (const field of TASK_FIELDS) stored[field] = record[field]
+          for (const field of OPTIONAL_TASK_FIELDS) {
+            if (field in record) stored[field] = record[field]
+          }
+          tasks.put(stored)
         }
         if (changes.deleteTaskId !== undefined) {
           tasks.delete(changes.deleteTaskId)

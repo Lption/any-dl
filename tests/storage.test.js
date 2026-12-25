@@ -234,7 +234,7 @@ describe('openDatabase', () => {
   // TC-066
   it('creates the database at version 1 with two object stores and their key paths', async () => {
     await withStore(async (store, db) => {
-      assert.equal(db.name, 'large-file-download-in-web')
+      assert.equal(db.name, 'any-dl')
       assert.equal(db.version, 1)
       assert.deepEqual(await globalThis.indexedDB.databases(), [
         { name: CONSTANTS.DB_NAME, version: CONSTANTS.DB_VERSION },
@@ -282,6 +282,52 @@ describe('openDatabase', () => {
       )
     } finally {
       second.close()
+      await deleteDatabase()
+    }
+  })
+
+  // TC-029
+  it('does not read the tasks left in a database under the old name, and leaves that database alone', async () => {
+    // 旧库名拼出来而不写全：改名提交之后仓库里不该再有写全的旧名字（同 tests/readme.test.js），
+    // 而这条用例非它不可——上一版留下的记录就在这个名字的库里。新旧两版各用各的库，旧库不迁移也不删
+    const oldName = ['large', 'file', 'download', 'in', 'web'].join('-')
+    assert.notEqual(oldName, CONSTANTS.DB_NAME)
+
+    // 上一版打开的是同一个函数、另一个库名：把 `open()` 引到旧库名上，建出来的库与当年一模一样
+    const oldFactory = /** @type {any} */ ({
+      open: (/** @type {string} */ _name, /** @type {number} */ version) =>
+        globalThis.indexedDB.open(oldName, version),
+    })
+    const old = await openDatabase(oldFactory)
+    try {
+      await createStore(old).apply({
+        putTask: task('legacy'),
+        putChunks: [chunk('legacy', 0, 99)],
+      })
+
+      // 新代码照常打开自己的库：旧库里的任务读不到
+      const db = await openDatabase()
+      try {
+        const store = createStore(db)
+        assert.equal(db.name, CONSTANTS.DB_NAME)
+        assert.deepEqual(await store.listTasks(), [])
+        assert.equal(await store.getTask('legacy'), undefined)
+      } finally {
+        db.close()
+      }
+
+      // 旧库没有被删，也没有被动过：还在，名字没变，记录与分片都还在
+      const names = (await globalThis.indexedDB.databases()).map(
+        ({ name }) => name,
+      )
+      assert.deepEqual(names.sort(), [oldName, CONSTANTS.DB_NAME].sort())
+      assert.equal(old.name, oldName)
+      const untouched = createStore(old)
+      assert.deepEqual(await untouched.getTask('legacy'), task('legacy'))
+      assert.equal((await untouched.getChunks('legacy')).length, 1)
+    } finally {
+      old.close()
+      await deleteDatabase(oldName)
       await deleteDatabase()
     }
   })
@@ -710,6 +756,90 @@ describe('createStore · apply', () => {
 
       const [first] = await store.getChunks('A')
       assert.deepEqual(Object.keys(first).sort(), CHUNK_FIELDS)
+    })
+  })
+
+  /** 直接写盘加的 6 个字段，按字母序 */
+  const DIRECT_FIELDS = [
+    'assembled',
+    'directLayout',
+    'directoryHandle',
+    'partsName',
+    'writeMode',
+    'written',
+  ]
+
+  // TC-025
+  it('stores and reads back the six fields a direct-writing record adds', async () => {
+    await withStore(async (store, db) => {
+      const directoryHandle = { kind: 'directory', name: 'downloads' }
+      const written = [{ start: 0, end: 99 }]
+      await store.apply({
+        putTask: /** @type {TaskRecord} */ ({
+          ...task('D'),
+          writeMode: 'direct',
+          directLayout: 'chunked',
+          written,
+          directoryHandle,
+          partsName: 'd.12345678.parts',
+          assembled: false,
+          // 运行期的东西不落库
+          received: [
+            { start: 0, end: 99 },
+            { start: 200, end: 299 },
+          ],
+        }),
+      })
+
+      const stored = await store.getTask('D')
+      assert.ok(stored)
+      assert.deepEqual(stored, {
+        ...task('D'),
+        writeMode: 'direct',
+        directLayout: 'chunked',
+        written,
+        directoryHandle,
+        partsName: 'd.12345678.parts',
+        assembled: false,
+      })
+      assert.deepEqual(
+        Object.keys(stored).sort(),
+        [...RECORD_FIELDS, ...DIRECT_FIELDS].sort(),
+      )
+      // 原来的 10 个字段照旧，数据库版本不变
+      assert.equal(db.version, 1)
+    })
+  })
+
+  // TC-026：0.1.0 形状的记录没有这六个字段
+  it('leaves the six new fields absent on a record that does not have them', async () => {
+    await withStore(async (store) => {
+      await store.apply({ putTask: task('A') })
+      const legacy = await store.getTask('A')
+      assert.ok(legacy)
+      for (const field of DIRECT_FIELDS) {
+        assert.equal(field in legacy, false, `${field} should be absent`)
+      }
+      assert.deepEqual(Object.keys(legacy).sort(), RECORD_FIELDS)
+
+      // 只有其中几个的记录（单文件直写的形状）：有几个写几个，不多出值为 undefined 的键
+      await store.apply({
+        putTask: /** @type {TaskRecord} */ ({
+          ...task('S'),
+          writeMode: 'direct',
+          directLayout: 'single-file',
+          written: [],
+        }),
+      })
+      const single = await store.getTask('S')
+      assert.ok(single)
+      assert.deepEqual(
+        Object.keys(single).sort(),
+        [...RECORD_FIELDS, 'directLayout', 'writeMode', 'written'].sort(),
+      )
+      assert.equal('directoryHandle' in single, false)
+      assert.equal('partsName' in single, false)
+      assert.equal('assembled' in single, false)
     })
   })
 

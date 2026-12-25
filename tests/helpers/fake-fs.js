@@ -11,6 +11,15 @@
  * 返回它，`requestPermission()` 把那个模式改成 `requestOutcome`（缺省 `'granted'`）并返回同一个值。
  * `isSameEntry()` 只认句柄对象本身：目录对同一个名字始终给出同一个句柄对象，所以两条任务拿到的是「同一个文件」。
  *
+ * I8：同一个文件上还有没关的流时，`createWritable()` 以 `NoModificationAllowedError` 拒绝，和 Chromium 一致。
+ * `close()`、`abort()` 在主体里把计数减一；主体经 `through()` 执行，没有挂住时同步跑完，所以不等待的
+ * `ignore(writable.abort())` 不会让紧接着的 `createWritable()` 误判。每个假文件的 `openStreams` 是此刻打开着的
+ * 流的数目，假目录的 `openStreams()` 把它下面全部文件的加起来：一组用例结束时据此断言没有留下打开的流。
+ *
+ * 目录可以有子目录：`getDirectoryHandle(name, { create })` 取或建，`entries()` 列出文件与子目录，`removeEntry(name)`
+ * 删文件或空目录（非空目录是 `InvalidModificationError`，名字不存在是 `NotFoundError`）。子目录有自己的控制面
+ * （调用日志、注入失败、挂住），只共用 `log` 那条时间线。
+ *
  * 本文件是测试辅助，不是测试文件（不匹配 `*.test.js`）。
  */
 
@@ -19,7 +28,7 @@
  *
  * @typedef {object} FakeFsCall
  * @property {string} method `getFile`、`createWritable`、`write`、`close`、`abort`、`remove`、`getFileHandle`、
- *     `queryPermission`、`requestPermission`、`isSameEntry` 之一
+ *     `getDirectoryHandle`、`entries`、`removeEntry`、`queryPermission`、`requestPermission`、`isSameEntry` 之一
  * @property {unknown[]} args 调用参数
  */
 
@@ -69,6 +78,7 @@
  *   exists: boolean,
  *   size: number,
  *   slice: (start: number, end: number) => Uint8Array,
+ *   openStreams: number,
  * }} FakeFile
  */
 
@@ -78,9 +88,13 @@
  * @typedef {FakeControl & {
  *   handle: any,
  *   files: Map<string, FakeFile>,
+ *   directories: Map<string, FakeDirectory>,
  *   file: (fileName: string) => FakeFile | undefined,
+ *   dir: (dirName: string) => FakeDirectory | undefined,
  *   add: (fileName: string, content?: Uint8Array | string) => FakeFile,
- *   onCreate: ((fileName: string) => FakeFile) | undefined,
+ *   addDirectory: (dirName: string) => FakeDirectory,
+ *   onCreate: ((fileName: string) => FakeFile | undefined) | undefined,
+ *   openStreams: () => number,
  * }} FakeDirectory
  */
 
@@ -91,9 +105,12 @@
  * - `exists`（文件）：文件在不在；给它赋值就是外部进程删除或创建了它。
  * - `size`、`slice(start, end)`（文件）：磁盘内容的字节数，以及它在 `[start, end)` 上的那一段。
  *   不拷贝整份文件；写入是整段替换内容，所以取出来的这一段不会被之后的写入改动。
+ * - `openStreams`（文件）：此刻打开着、还没 `close()`/`abort()` 的流的数目（I8）。
  * - `files`、`file(name)`、`add(name, content)`（目录）：条目表、按名字取条目、往目录里放一个文件。
- * - `onCreate`（目录）：`getFileHandle(..., { create: true })` 创建文件时返回哪个假文件，缺省新建一个空文件。
- *   用它让「刚创建的文件」是测试手里已有的某个句柄。
+ * - `directories`、`dir(name)`、`addDirectory(name)`（目录）：子目录表、按名字取子目录、往目录里放一个空子目录。
+ * - `onCreate`（目录）：`getFileHandle(..., { create: true })` 创建文件时返回哪个假文件；返回 `undefined`
+ *   或没设时新建一个空文件。用它让「刚创建的文件」是测试手里已有的某个句柄。
+ * - `openStreams()`（目录）：它下面（含子目录）全部文件此刻打开着的流的数目。
  */
 
 /**
@@ -278,6 +295,8 @@ export function createFakeFile(options = {}) {
   const control = createControl(options)
   const notFound = () =>
     new DOMException(`A file named "${name}" was not found`, 'NotFoundError')
+  /** 此刻打开着、还没 `close()`/`abort()` 的流的数目（I8） */
+  let openStreams = 0
 
   /** @type {any} */
   const handle = {
@@ -298,9 +317,17 @@ export function createFakeFile(options = {}) {
       return control.through('createWritable', args, async () => {
         const keep = writableOptions?.keepExistingData === true
         if (keep && !present) throw notFound()
+        // I8：同一个文件同一时刻至多一个打开的可写流，与 Chromium 一致
+        if (openStreams > 0) {
+          throw new DOMException(
+            `Another writable stream is still open on "${name}"`,
+            'NoModificationAllowedError',
+          )
+        }
         /** 草稿：`close()` 之前磁盘上的内容不受它影响 */
         let draft = keep ? bytes.slice() : new Uint8Array(0)
         let open = true
+        openStreams++
         return {
           write(/** @type {any} */ params) {
             control.enter('write', [params])
@@ -325,6 +352,7 @@ export function createFakeFile(options = {}) {
             return control.through('close', [], async () => {
               if (!open) return
               open = false
+              openStreams--
               bytes = draft
               present = true
             })
@@ -332,7 +360,9 @@ export function createFakeFile(options = {}) {
           abort() {
             control.enter('abort')
             return control.through('abort', [], async () => {
+              if (!open) return
               open = false
+              openStreams--
             })
           },
         }
@@ -387,6 +417,10 @@ export function createFakeFile(options = {}) {
     get size() {
       return bytes.byteLength
     },
+    /** 此刻打开着的流的数目（I8） */
+    get openStreams() {
+      return openStreams
+    },
     /** @param {number} start @param {number} end */
     slice: (start, end) => bytes.subarray(start, end),
   }
@@ -394,15 +428,17 @@ export function createFakeFile(options = {}) {
 
 /**
  * 造一个目录和它的句柄。`getFileHandle(name)` 只找目录里现成的条目，找不到是 `NotFoundError`；
- * 带 `{ create: true }` 时没有就创建一个空文件。名字不合法抛 `TypeError`。都与 Chromium 一致。
+ * 带 `{ create: true }` 时没有就创建一个空文件。`getDirectoryHandle(name)` 同理，创建的是空目录。
+ * 名字不合法抛 `TypeError`。都与 Chromium 一致。
  *
  * @param {{
  *   name?: string,
  *   files?: { name: string, content?: Uint8Array | string }[],
+ *   directories?: string[],
  *   log?: string[],
  *   permission?: PermissionSetup,
  *   requestOutcome?: PermissionState,
- * }} [options] `files` 是目录里已有的文件
+ * }} [options] `files` 是目录里已有的文件，`directories` 是已有的（空）子目录
  * @returns {FakeDirectory}
  */
 export function createFakeDirectory(options = {}) {
@@ -410,7 +446,9 @@ export function createFakeDirectory(options = {}) {
   const control = createControl(options)
   /** @type {Map<string, FakeFile>} */
   const files = new Map()
-  /** @type {((fileName: string) => FakeFile) | undefined} */
+  /** @type {Map<string, FakeDirectory>} */
+  const directories = new Map()
+  /** @type {((fileName: string) => FakeFile | undefined) | undefined} */
   let onCreate
 
   /**
@@ -423,7 +461,26 @@ export function createFakeDirectory(options = {}) {
     files.set(fileName, file)
     return file
   }
+
+  /**
+   * 造一个空的子目录并放进来。
+   *
+   * @param {string} dirName
+   * @returns {FakeDirectory}
+   */
+  function addDirectory(dirName) {
+    const child = createFakeDirectory({ name: dirName, log })
+    directories.set(dirName, child)
+    return child
+  }
   for (const entry of options.files ?? []) add(entry.name, entry.content)
+  for (const dirName of options.directories ?? []) addDirectory(dirName)
+
+  const notFound = (/** @type {string} */ entryName) =>
+    new DOMException(
+      `An entry named "${entryName}" was not found`,
+      'NotFoundError',
+    )
 
   /** @type {any} */
   const handle = {
@@ -446,16 +503,67 @@ export function createFakeDirectory(options = {}) {
         // 条目在、文件却已被删除（`remove()` 或外部删除）：与从来没有过一样
         const existing = files.get(fileName)
         if (existing?.exists) return existing.handle
-        if (!createOptions?.create) {
-          throw new DOMException(
-            `A file named "${fileName}" was not found`,
-            'NotFoundError',
-          )
-        }
+        if (!createOptions?.create) throw notFound(fileName)
         const created = existing ?? onCreate?.(fileName) ?? add(fileName)
         if (!created.exists) created.content = new Uint8Array(0)
         files.set(fileName, created)
         return created.handle
+      })
+    },
+
+    getDirectoryHandle(
+      /** @type {any} */ dirName,
+      /** @type {any} */ createOptions,
+    ) {
+      const args =
+        createOptions === undefined ? [dirName] : [dirName, createOptions]
+      control.enter('getDirectoryHandle', args)
+      return control.through('getDirectoryHandle', args, async () => {
+        if (!isAllowedName(dirName)) {
+          throw new TypeError(
+            `Name "${String(dirName)}" is not a valid directory name`,
+          )
+        }
+        const existing = directories.get(dirName)
+        if (existing) return existing.handle
+        if (!createOptions?.create) throw notFound(dirName)
+        return addDirectory(dirName).handle
+      })
+    },
+
+    /**
+     * 目录里的条目：文件在前、子目录在后，各按放进去的先后。已被删除的文件不列。
+     */
+    async *entries() {
+      control.enter('entries')
+      // 经 through()：注入的失败与挂住对它同样生效
+      await control.through('entries', [], async () => {})
+      for (const [fileName, file] of files) {
+        if (file.exists) yield [fileName, file.handle]
+      }
+      for (const [dirName, child] of directories) {
+        yield [dirName, child.handle]
+      }
+    },
+
+    removeEntry(/** @type {any} */ entryName) {
+      control.enter('removeEntry', [entryName])
+      return control.through('removeEntry', [entryName], async () => {
+        const child = directories.get(entryName)
+        if (child) {
+          // 非空目录删不掉，与真实的实现一致（它不递归）
+          if (child.files.size > 0 || child.directories.size > 0) {
+            throw new DOMException(
+              `The directory "${String(entryName)}" is not empty`,
+              'InvalidModificationError',
+            )
+          }
+          directories.delete(entryName)
+          return
+        }
+        const file = files.get(entryName)
+        if (!file?.exists) throw notFound(entryName)
+        files.delete(entryName)
       })
     },
   }
@@ -483,15 +591,27 @@ export function createFakeDirectory(options = {}) {
       control.requestOutcome = value
     },
     files,
+    directories,
     file: (/** @type {string} */ fileName) => files.get(fileName),
+    dir: (/** @type {string} */ dirName) => directories.get(dirName),
     add,
+    addDirectory,
     get onCreate() {
       return onCreate
     },
     set onCreate(
-      /** @type {((fileName: string) => FakeFile) | undefined} */ value,
+      /** @type {((fileName: string) => FakeFile | undefined) | undefined} */ value,
     ) {
       onCreate = value
+    },
+    /** 它下面（含子目录）全部文件此刻打开着的流的数目 */
+    openStreams() {
+      let count = 0
+      for (const file of files.values()) count += file.openStreams
+      for (const child of directories.values()) {
+        count += child.openStreams()
+      }
+      return count
     },
   }
 }

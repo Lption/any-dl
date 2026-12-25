@@ -21,22 +21,33 @@ const SRC = fileURLToPath(new URL('../src/', import.meta.url))
 
 /**
  * Worker 侧的三层，自上而下（架构 2.1 的依赖图）。两侧共用的模块在最下面，谁都可以依赖。
- * 同一层之间没有规定：`merge.js` 取 `ranges.js` 的 `contiguousPrefix` 是架构 2.3 写明的。
+ * 同一层之间没有规定：`merge.js` 取 `ranges.js` 的 `contiguousPrefix`、两个直接写入端取 `direct.js` 的账本
+ * 都是架构 2.1、2.2 写明的。
  */
 const WORKER_LAYERS = [
   ['worker/index.js'],
   ['worker/core.js', 'worker/storage.js'],
-  ['worker/chunk.js', 'worker/merge.js', 'worker/ranges.js'],
+  [
+    'worker/chunk.js',
+    'worker/merge.js',
+    'worker/ranges.js',
+    'worker/direct.js',
+    'worker/direct-chunked.js',
+    'worker/direct-single.js',
+  ],
 ]
 
 /** 库里只允许这一个模块引用 `self` 与 `window`（架构 2.1、2.4） */
 const WORKER_ENTRY = 'worker/index.js'
 
-/** 不碰 IndexedDB 与锁的三个模块（架构 2.1） */
+/** 不碰 IndexedDB 与锁的模块（架构 2.1）：记录经注入的 `store` 写 */
 const PURE_WORKER_MODULES = [
   'worker/chunk.js',
   'worker/merge.js',
   'worker/ranges.js',
+  'worker/direct.js',
+  'worker/direct-chunked.js',
+  'worker/direct-single.js',
 ]
 
 /**
@@ -226,10 +237,16 @@ describe('dependency direction (architecture 2.1)', () => {
     assert.ok(byName.get(WORKER_ENTRY)?.identifiers.has('self'))
   })
 
-  it('keeps IndexedDB and locks out of chunk.js, merge.js and ranges.js', () => {
+  // TC-039
+  it('keeps IndexedDB and locks out of the pure worker modules', () => {
+    // 表里就是全部纯模块：新增一个这样的文件时先把它加进来
     for (const rel of PURE_WORKER_MODULES) {
       const module = byName.get(rel)
       assert.ok(module, `${rel} is missing`)
+      assert.ok(
+        WORKER_LAYERS.at(-1)?.includes(rel),
+        `${rel} sits in the bottom layer`,
+      )
       for (const name of module.identifiers) {
         assert.ok(
           !isStorageOrLock(name),

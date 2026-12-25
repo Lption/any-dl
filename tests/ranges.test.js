@@ -1,9 +1,13 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  coalesce,
   contiguousPrefix,
+  coveredSize,
+  covers,
   pendingRanges,
   planRanges,
+  prefixLength,
   subtract,
 } from '../src/worker/ranges.js'
 
@@ -399,6 +403,95 @@ describe('pendingRanges', () => {
       }
     }
   })
+
+  // TC-037
+  it('deducts what a direct-writing record has received, not mergedSize and chunks', () => {
+    // mergedSize 只是前缀：[0,100) 已提交，[200,300) 也收到了（比如写进了流还没提交）
+    const record = /** @type {TaskRecord} */ ({
+      ...makeRecord({ fileSize: 1000 }),
+      writeMode: 'direct',
+      directLayout: 'chunked',
+      mergedSize: 100,
+      written: [closed(0, 99)],
+      received: [closed(0, 99), closed(200, 299)],
+    })
+    assert.deepEqual(pendingRanges(record, 100), [
+      closed(100, 199),
+      closed(300, 399),
+      closed(400, 499),
+      closed(500, 599),
+      closed(600, 699),
+      closed(700, 799),
+      closed(800, 899),
+      closed(900, 999),
+    ])
+    // 升序，队首是从 0 起的第一个缺口
+    assert.deepEqual(pendingRanges(record, 100)[0], closed(100, 199))
+    // 同样的字节摆在缓冲写盘的记录上，扣的是 mergedSize 加 chunks，与第一期完全相同：
+    // [200,300) 没被缓冲，仍然要下
+    const buffered = makeRecord({
+      fileSize: 1000,
+      mergedSize: 100,
+      chunks: [],
+    })
+    assert.deepEqual(pendingRanges(buffered, 100)[1], closed(200, 299))
+  })
+
+  // TC-037：没有运行的时候记录上没有 received，按 written 算
+  it('falls back to written when a direct-writing record has no received ranges', () => {
+    const record = /** @type {TaskRecord} */ ({
+      ...makeRecord({ fileSize: 300 }),
+      writeMode: 'direct',
+      directLayout: 'chunked',
+      mergedSize: 100,
+      written: [closed(0, 99), closed(200, 249)],
+    })
+    assert.deepEqual(pendingRanges(record, 100), [
+      closed(100, 199),
+      closed(250, 299),
+    ])
+    // 与收到的东西恰好等于 written 时一样
+    const running = { ...record, received: [...(record.written ?? [])] }
+    assert.deepEqual(pendingRanges(running, 100), pendingRanges(record, 100))
+  })
+
+  it('names exactly the bytes a direct-writing record has not received, on random input', () => {
+    const random = mulberry32(0xd17ec7)
+    for (let round = 0; round < 1000; round++) {
+      const size = 1 + Math.floor(random() * 60)
+      // 收到的段可以乱序、重叠、相接：与写入端并进 received 之前的样子一致
+      const received = Array.from({ length: Math.floor(random() * 6) }, () => {
+        const start = Math.floor(random() * size)
+        return closed(
+          start,
+          Math.min(size - 1, start + Math.floor(random() * 8)),
+        )
+      })
+      const record = /** @type {TaskRecord} */ ({
+        ...makeRecord({ fileSize: size }),
+        writeMode: 'direct',
+        received,
+      })
+      const chunkSize = 1 + Math.floor(random() * 8)
+
+      const pending = pendingRanges(record, chunkSize)
+
+      const got = bytesOf(received)
+      const missing = Array.from({ length: size }, (_, byte) => byte).filter(
+        (byte) => !got.has(byte),
+      )
+      assert.deepEqual(bytesOf(pending), new Set(missing), `round ${round}`)
+      let previousEnd = -1
+      for (const { start, end } of pending) {
+        assert.ok(start > previousEnd, `round ${round}: out of order`)
+        assert.equal(Math.floor(start / chunkSize), Math.floor(end / chunkSize))
+        previousEnd = end
+      }
+      if (pending.length > 0) {
+        assert.equal(pending[0].start, missing[0], `round ${round}`)
+      }
+    }
+  })
 })
 
 describe('contiguousPrefix', () => {
@@ -451,5 +544,87 @@ describe('contiguousPrefix', () => {
     const [first, second] = contiguousPrefix(record)
     assert.equal(first, record.chunks?.[0])
     assert.equal(second, record.chunks?.[1])
+  })
+})
+
+describe('coalesce (exported for the writing sinks)', () => {
+  it('sorts, merges overlaps and joins touching ranges into new objects', () => {
+    const input = [closed(10, 19), closed(0, 4), closed(5, 9), closed(30, 39)]
+    const snapshot = input.map(({ start, end }) => ({ start, end }))
+    const merged = coalesce(input)
+    assert.deepEqual(merged, [closed(0, 19), closed(30, 39)])
+    // 不改动入参，返回的是新对象：写入端靠它替换 written、received，不就地修改
+    assert.deepEqual(input, snapshot)
+    assert.notEqual(merged[0], input[1])
+  })
+
+  it('keeps a range that another one contains and joins the overlaps', () => {
+    assert.deepEqual(
+      coalesce([closed(0, 100), closed(50, 60), closed(100, 120)]),
+      [closed(0, 120)],
+    )
+    assert.deepEqual(coalesce([]), [])
+  })
+})
+
+describe('prefixLength', () => {
+  // TC-034
+  it('counts the bytes covered continuously from 0', () => {
+    assert.equal(prefixLength([]), 0)
+    assert.equal(prefixLength([closed(0, 9)]), 10)
+    // 前面有缺口：从 0 起一点都没覆盖
+    assert.equal(prefixLength([closed(5, 9)]), 0)
+    assert.equal(prefixLength([closed(0, 4), closed(10, 14)]), 5)
+    // 相接的两段连起来
+    assert.equal(prefixLength([closed(0, 4), closed(5, 9)]), 10)
+  })
+
+  it('does not count a range that starts before the cursor', () => {
+    // 乱序或重叠的输入要先整理：这里只认整理过的列表，第一段接不上就停
+    assert.equal(prefixLength([closed(0, 4), closed(2, 9)]), 5)
+  })
+})
+
+describe('coveredSize', () => {
+  // TC-035
+  it('adds up the bytes of the ranges', () => {
+    assert.equal(coveredSize([]), 0)
+    assert.equal(coveredSize([closed(0, 9)]), 10)
+    assert.equal(coveredSize([closed(0, 4), closed(10, 14)]), 10)
+  })
+
+  it('counts overlapping input once it has been coalesced', () => {
+    const overlapping = [closed(0, 99), closed(50, 149)]
+    // 直接相加会把重叠的 50 字节算两遍：调用方先整理
+    assert.equal(coveredSize(overlapping), 200)
+    assert.equal(coveredSize(coalesce(overlapping)), 150)
+  })
+})
+
+describe('covers', () => {
+  // TC-036
+  const ranges = [closed(0, 99), closed(200, 299)]
+  it('is true only when [start, end) lies entirely inside the ranges', () => {
+    assert.equal(covers(ranges, 0, 100), true)
+    assert.equal(covers(ranges, 50, 60), true)
+    assert.equal(covers(ranges, 200, 300), true)
+    // 部分覆盖
+    assert.equal(covers(ranges, 50, 150), false)
+    assert.equal(covers(ranges, 150, 250), false)
+    // 不覆盖
+    assert.equal(covers(ranges, 100, 200), false)
+  })
+
+  it('is true when there is nothing to cover', () => {
+    assert.equal(covers(ranges, 100, 100), true)
+    assert.equal(covers(ranges, 150, 120), true)
+    assert.equal(covers([], 0, 0), true)
+  })
+
+  it('joins touching ranges: a list that was never coalesced still covers across them', () => {
+    const touching = [closed(0, 1999), closed(2000, 2249)]
+    assert.equal(covers(touching, 0, 2250), true)
+    assert.equal(covers(touching, 0, 2251), false)
+    assert.equal(covers([closed(100, 199), closed(0, 99)], 0, 200), false)
   })
 })

@@ -4,3 +4,5 @@ coverage/
 package-lock.json
 examples/vite/dist/
 examples/vite/package-lock.json
+# 代码图谱是 Graphify 按代码生成的（graph.json 是一整行），每次更新都会重写，不归格式检查管
+graphify-out/

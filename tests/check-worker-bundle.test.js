@@ -20,8 +20,7 @@ const WORKER_ENTRY = pathToFileURL(
 ).href
 
 /** 两个标记。真实的入口 chunk 也带着它们，所以假的入口 chunk 也放上 */
-const MARKERS =
-  'const markers=["ERR_RANGE_NOT_SUPPORTED","large-file-download-in-web"];'
+const MARKERS = 'const markers=["ERR_RANGE_NOT_SUPPORTED","any-dl"];'
 /** 没有自举语句的 worker chunk：有标记，但加载之后什么都不做 */
 const DEAD_CHUNK = `${MARKERS}export{markers};`
 /** 有自举语句的 worker chunk */
@@ -225,7 +224,7 @@ describe('scripts/check-worker-bundle.mjs', () => {
   })
 
   test('rejects a worker chunk that was dropped from the bundle', async () => {
-    // 使用方自己的 Worker 文件里 `import 'large-file-download-in-web/worker'` 被打包工具按 sideEffects
+    // 使用方自己的 Worker 文件里 `import 'any-dl/worker'` 被打包工具按 sideEffects
     // 整行摇掉之后，Vite 打出来的 worker chunk 就是这个 36 字节的空壳
     await rejects(
       checkWorkerBundle(
@@ -233,14 +232,14 @@ describe('scripts/check-worker-bundle.mjs', () => {
           'assets/index-bbbb.js': '(function() {\n  "use strict";\n})();',
         }),
       ),
-      /the worker chunk assets\/index-bbbb\.js does not contain ERR_RANGE_NOT_SUPPORTED nor large-file-download-in-web.*"sideEffects"/,
+      /the worker chunk assets\/index-bbbb\.js does not contain ERR_RANGE_NOT_SUPPORTED nor any-dl.*"sideEffects"/,
     )
   })
 
   test('rejects a worker chunk with only one of the two markers', async () => {
     // 两个标记缺哪个都不行，各试一次
     for (const [index, chunk] of [
-      'export const db="large-file-download-in-web";',
+      'export const db="any-dl";',
       'export const code="ERR_RANGE_NOT_SUPPORTED";',
     ].entries()) {
       await rejects(
@@ -249,7 +248,7 @@ describe('scripts/check-worker-bundle.mjs', () => {
             'assets/index-bbbb.js': chunk,
           }),
         ),
-        /does not contain (ERR_RANGE_NOT_SUPPORTED|large-file-download-in-web): the library's worker code is not in it/,
+        /does not contain (ERR_RANGE_NOT_SUPPORTED|any-dl): the library's worker code is not in it/,
       )
     }
   })
@@ -416,7 +415,7 @@ addEventListener("message", () => postMessage({ type: "reply", requestId: 2, ok:
     // 加载 chunk 之前脚本把 JS 文件写进系统临时目录里的一个新目录；成功、失败两种收场都要删掉它
     const staged = async () =>
       (await readdir(tmpdir())).filter((name) =>
-        name.startsWith('large-file-download-in-web-bundle-'),
+        name.startsWith('any-dl-bundle-'),
       ).length
     const before = await staged()
     await checkWorkerBundle(await complete('staged-ok'), {

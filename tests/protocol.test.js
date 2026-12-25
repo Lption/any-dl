@@ -69,6 +69,18 @@ describe('DownloadError', () => {
     }
   })
 
+  // TC-033：两条文案的含义随直接写盘扩大，错误码不新增（上面仍是 22 个）
+  it('mentions in two default messages what direct writing added to them', () => {
+    assert.match(
+      new DownloadError('ERR_WRITE_FAILED').message,
+      /does not have the expected size after the final write/,
+    )
+    assert.match(
+      new DownloadError('ERR_FILE_CHANGED').message,
+      /part file was truncated or removed repeatedly/,
+    )
+  })
+
   it('keeps a custom message and every detail it is given', () => {
     const cause = new Error('root cause')
     const error = new DownloadError('ERR_SIZE_MISMATCH', 'size differs', {
@@ -418,6 +430,7 @@ describe('defaults', () => {
     'retryDelayMs',
     'idleTimeoutMs',
     'mergeThresholdBytes',
+    'commitIntervalBytes',
     'maxStallMs',
   ]
   const RUN_DEFAULTS = {
@@ -427,6 +440,7 @@ describe('defaults', () => {
     retryDelayMs: 1000,
     idleTimeoutMs: 30000,
     mergeThresholdBytes: 1073741824,
+    commitIntervalBytes: 1073741824,
     maxStallMs: 300000,
   }
 
@@ -436,14 +450,20 @@ describe('defaults', () => {
     assert.ok(Object.isFrozen(DEFAULTS))
   })
 
+  // TC-032
   it('exposes the fixed constants', () => {
     assert.deepEqual(CONSTANTS, {
       WATCHDOG_INTERVAL_MS: 1000,
       RETRY_BACKOFF_CAP_MS: 30000,
       MAX_RESETS: 2,
-      DB_NAME: 'large-file-download-in-web',
+      DB_NAME: 'any-dl',
       DB_VERSION: 1,
-      LOCK_PREFIX: 'large-file-download-in-web:',
+      LOCK_PREFIX: 'any-dl:',
+      // 8 MiB
+      ASSEMBLY_READ_BYTES: 8388608,
+      PARTS_PREFIX_MAX_BYTES: 48,
+      PARTS_DIR_SUFFIX: '.parts',
+      PART_FILE_PREFIX: 'part-',
     })
   })
 
@@ -476,7 +496,7 @@ describe('defaults', () => {
     assert.equal(resolved.parallel, DEFAULTS.parallel)
   })
 
-  it('reads only the seven run options and ignores everything else', () => {
+  it('reads only the eight run options and ignores everything else', () => {
     // 主线程就是这样调用的：把整个 task 传进来，只取其中的运行参数
     /** @type {import('../src/types.js').DownloadTask} */
     const task = {
@@ -527,6 +547,39 @@ describe('defaults', () => {
       )
       assert.ok(error.message.includes(key), error.message)
     }
+  })
+
+  // TC-031
+  it('validates commitIntervalBytes like every run option that must be a positive integer', () => {
+    for (const value of [0, -1, 1.5, 'x', NaN]) {
+      const error = catchDownloadError(
+        () =>
+          resolveRunOptions(
+            /** @type {any} */ ({ commitIntervalBytes: value }),
+          ),
+        'ERR_INVALID_TASK',
+      )
+      assert.equal(
+        error.message,
+        `commitIntervalBytes must be a positive integer, got ${typeof value === 'string' ? JSON.stringify(value) : String(value)}`,
+      )
+    }
+    // 正整数照常通过；合并顺序同别的运行参数：任务传入 > defaults > DEFAULTS
+    assert.equal(
+      resolveRunOptions(
+        { commitIntervalBytes: 4096 },
+        { commitIntervalBytes: 2048 },
+      ).commitIntervalBytes,
+      4096,
+    )
+    assert.equal(
+      resolveRunOptions({}, { commitIntervalBytes: 2048 }).commitIntervalBytes,
+      2048,
+    )
+    assert.equal(
+      resolveRunOptions().commitIntervalBytes,
+      DEFAULTS.commitIntervalBytes,
+    )
   })
 
   it('also validates values that come from defaults', () => {

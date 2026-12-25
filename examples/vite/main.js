@@ -3,12 +3,12 @@
  * `npm run check:bundler` 冒烟：那个脚本把 `npm pack` 出来的包装进本目录的 `node_modules`，用 Vite 构建一次，
  * 再由 `scripts/check-worker-bundle.mjs` 断言产物。README 的「快速上手」用的是第一种接法的代码。
  *
- * 走的是使用方真实安装到的内容：`large-file-download-in-web` 经 `exports` 解析，`?worker` 由 Vite 处理——它把入口
+ * 走的是使用方真实安装到的内容：`any-dl` 经 `exports` 解析，`?worker` 由 Vite 处理——它把入口
  * 和依赖的模块打成一个 worker chunk，再把默认导出换成一个 Worker 构造函数。
  */
 
-import { createDownloadManager, isSupported } from 'large-file-download-in-web'
-import DownloadWorker from 'large-file-download-in-web/worker?worker'
+import { createDownloadManager, isSupported } from 'any-dl'
+import DownloadWorker from 'any-dl/worker?worker'
 import OwnDownloadWorker from './download.worker.js?worker'
 
 const support = document.querySelector('#support')

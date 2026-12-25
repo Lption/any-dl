@@ -1,10 +1,10 @@
-# CI 只调用 package.json 里的脚本（npm ci、npm run check、npm run check:bundler），不在工作流里另写一套命令：
+# CI 只调用 package.json 里的脚本（npm ci、npm run check、npm run check:bundler、npm run check:browser），不在工作流里另写一套命令：
 # 本地与 CI 跑的是同一条命令，脚本改了这里不用跟着改。
 name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, release, 'feat/**']
   pull_request:
 
 # 只需要读取仓库内容
@@ -14,8 +14,8 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    # 测试没有内置超时，挂住时不要跑满默认的 6 小时
-    timeout-minutes: 15
+    # 测试没有内置超时，挂住时不要跑满默认的 6 小时；加上浏览器检查之后留 30 分钟
+    timeout-minutes: 30
     steps:
       # 仓库是 SHA-256 对象格式，checkout v5 不支持（v6 起才按远端的格式初始化）
       - uses: actions/checkout@v6
@@ -26,3 +26,7 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm run check:bundler
+      # CHROME_NO_SANDBOX=1 让脚本给 Chrome 加 --no-sandbox（CI 用；见 scripts/check-browser.mjs 的头注释）
+      - run: npm run check:browser
+        env:
+          CHROME_NO_SANDBOX: '1'

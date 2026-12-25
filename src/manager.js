@@ -2,8 +2,9 @@
  * 主线程侧的下载管理器：决定每个任务写到哪个文件，按需创建 Worker、收发命令、转发事件、维护运行中的任务，
  * 并在 Worker 失控时收场。
  *
- * 这里不碰下载逻辑：`start()` 只做方案 3.6 的句柄来源判定，`cancel()` 只决定要不要删文件，下载、落库、合并、
- * 清理都在 Worker 里。浏览器全局一律经 `options.env ?? globalThis` 访问，测试里注入替身。
+ * 这里不碰下载逻辑：`start()` 只做方案 3.6 的句柄来源判定，并定下新任务的写入方式与落盘机制
+ * （分块直写时由它建分块目录）；`cancel()` 只决定要不要删目标文件与分块目录。下载、落库、写入、清理都在
+ * Worker 里。浏览器全局一律经 `options.env ?? globalThis` 访问，测试里注入替身。
  *
  * 与 Worker 之间的约定（方案 3.5）：
  * - 每条命令带 `requestId`，应答经 `tracker` 交回发出它的那个 Promise。超时的请求以 `ERR_TIMEOUT` reject，
@@ -13,7 +14,7 @@
  *   终止这个实例，下次调用时重建。
  */
 
-import { DEFAULTS, resolveRunOptions } from './defaults.js'
+import { CONSTANTS, DEFAULTS, resolveRunOptions } from './defaults.js'
 import {
   DownloadError,
   ERROR_CODES,
@@ -31,6 +32,7 @@ import {
 
 /** @typedef {import('./types.js').CancelReply} CancelReply */
 /** @typedef {import('./types.js').CommandType} CommandType */
+/** @typedef {import('./types.js').DirectLayout} DirectLayout */
 /** @typedef {import('./types.js').DownloadEventMap} DownloadEventMap */
 /** @typedef {import('./types.js').DownloadManager} DownloadManager */
 /** @typedef {import('./types.js').DownloadTask} DownloadTask */
@@ -48,6 +50,7 @@ import {
 /** @typedef {import('./types.js').StartResult} StartResult */
 /** @typedef {import('./types.js').TaskDetail} TaskDetail */
 /** @typedef {import('./types.js').TaskInfo} TaskInfo */
+/** @typedef {import('./types.js').WriteMode} WriteMode */
 /** @typedef {import('./types.js').WorkerEventMessage} WorkerEventMessage */
 
 /** `fetch` 的 `credentials` 的全部取值 */
@@ -128,6 +131,13 @@ function validateTaskInput(task) {
     throw invalidTask("pickerMode must be 'directory' or 'save-file'")
   }
   if (
+    task.writeMode !== undefined &&
+    task.writeMode !== 'direct' &&
+    task.writeMode !== 'buffered'
+  ) {
+    throw invalidTask("writeMode must be 'direct' or 'buffered'")
+  }
+  if (
     task.fileSize != null &&
     !(Number.isSafeInteger(task.fileSize) && task.fileSize >= 0)
   ) {
@@ -177,6 +187,31 @@ function validateFileName(name) {
       'fileName must be a non-empty string without path separators',
     )
   }
+}
+
+/**
+ * 分块目录的名字：`<文件名的前缀>.<uuid 去掉连字符后的前 8 位><CONSTANTS.PARTS_DIR_SUFFIX>`。
+ *
+ * 前缀取 `fileName` 开头的码点，按 UTF-8 计不超过 `CONSTANTS.PARTS_PREFIX_MAX_BYTES` 字节，不把一个字符切成
+ * 两半（按码点截，不按码元截）。留一段文件名而不是只用随机串，是为了残留的分块目录能被认出是哪个下载的。
+ * 整个名字不超过 48 + 1 + 8 + 6 = 63 字节，常见文件系统对单个名字的 255 字节上限碰不到。
+ *
+ * @param {string} fileName
+ * @param {string} uuid `crypto.randomUUID()` 的结果
+ * @returns {string}
+ */
+export function partsDirectoryName(fileName, uuid) {
+  const encoder = new TextEncoder()
+  let prefix = ''
+  let bytes = 0
+  for (const point of fileName) {
+    const size = encoder.encode(point).byteLength
+    if (bytes + size > CONSTANTS.PARTS_PREFIX_MAX_BYTES) break
+    prefix += point
+    bytes += size
+  }
+  const tag = uuid.replace(/-/g, '').slice(0, 8)
+  return `${prefix}.${tag}${CONSTANTS.PARTS_DIR_SUFFIX}`
 }
 
 /**
@@ -324,7 +359,8 @@ function isPauseReply(result) {
 }
 
 /**
- * `cancel` 应答的 `result` 必须是 `{ fileRemoved, outcome? }`：`fileRemoved` 是布尔值，`outcome` 只可能是 `'completed'`。
+ * `cancel` 应答的 `result` 必须是 `{ fileRemoved, outcome?, partsRemoved? }`：`fileRemoved` 是布尔值，
+ * `outcome` 只可能是 `'completed'`，`partsRemoved`（只有分块直写的任务带）可以缺省，出现时必须是布尔值。
  *
  * @param {unknown} result
  * @returns {result is CancelReply}
@@ -333,7 +369,9 @@ function isCancelReply(result) {
   return (
     isObject(result) &&
     typeof result.fileRemoved === 'boolean' &&
-    (result.outcome === undefined || result.outcome === 'completed')
+    (result.outcome === undefined || result.outcome === 'completed') &&
+    (result.partsRemoved === undefined ||
+      typeof result.partsRemoved === 'boolean')
   )
 }
 
@@ -356,6 +394,7 @@ export function createDownloadManager(options) {
     createWorker,
     pickDirectory,
     pickerMode = 'directory',
+    writeMode = 'direct',
     defaults = {},
     requestTimeoutMs = DEFAULTS.requestTimeoutMs,
     debug = false,
@@ -365,6 +404,9 @@ export function createDownloadManager(options) {
   }
   if (pickerMode !== 'directory' && pickerMode !== 'save-file') {
     throw new TypeError("pickerMode must be 'directory' or 'save-file'")
+  }
+  if (writeMode !== 'direct' && writeMode !== 'buffered') {
+    throw new TypeError("writeMode must be 'direct' or 'buffered'")
   }
   if (!isObject(defaults)) {
     throw new TypeError('defaults must be an object')
@@ -403,7 +445,7 @@ export function createDownloadManager(options) {
   /** `debug` 打开时把收发的消息打到控制台；下载地址的查询串与请求头的值先打成占位符（`forLog`） */
   const log = debug
     ? (/** @type {unknown[]} */ ...args) =>
-        env.console?.log?.('[large-file-download-in-web]', ...args)
+        env.console?.log?.('[any-dl]', ...args)
     : () => {}
 
   /**
@@ -623,16 +665,27 @@ export function createDownloadManager(options) {
   }
 
   /**
-   * 启动失败的统一清理：本次创建的占位文件删掉。`ERR_TIMEOUT` 例外——超时后任务未必没启动，
-   * 迟到的应答仍可能让它开始写这个文件。
+   * 启动失败的统一清理：本次创建的占位文件、本次创建的（此时是空的）分块目录删掉。`ERR_TIMEOUT` 例外——
+   * 超时后任务未必没启动，迟到的应答仍可能让它开始往这个文件、这个目录里写。
+   *
+   * 删分块目录只看 `partsName` 是否非空（它非空就表示目录是这次 `start()` 建的），不看 `createdNow`：
+   * `overwrite: true` 拿到的是目录里原有的文件、「同时给两个句柄」的任务走 `task.fileHandle` 那一支，
+   * 这两类任务的 `createdNow` 都是假，启动失败时同样不能把空分块目录留在使用方的目录里。
    *
    * @param {StartContext} context
    * @param {DownloadError} error
    */
   function failStart(context, error) {
-    if (context.createdNow && error.code !== ERROR_CODES.ERR_TIMEOUT) {
+    if (error.code === ERROR_CODES.ERR_TIMEOUT) return
+    if (context.createdNow) {
       const handle = /** @type {PermFileHandle} */ (context.fileHandle)
       if (handle.remove) ignore(handle.remove())
+    }
+    if (context.partsName !== null) {
+      const directory = /** @type {PermDirectoryHandle} */ (
+        context.partsDirectory
+      )
+      ignore(directory.removeEntry(context.partsName))
     }
   }
 
@@ -874,16 +927,34 @@ export function createDownloadManager(options) {
    * 新建任务三种来源都要定 `owned`：文件是本库这次创建的，或者现在还不存在（首次合并才会写进内容），
    * 文件里的内容才归本库所有。
    *
+   * 随结果一起给出「目标文件所在目录」的句柄，新建的分块直写任务把分块目录建在它里面：目录模式本来就在手里
+   * （`pickDirectoryHandle()` 的返回值），直接给 `fileHandle` 的任务取 `task.directoryHandle`，另存为拿不到，是 `null`。
+   * 续传时分块直写的记录带着记录里的目录句柄——续传要凭它找回分块目录；它的权限先于文件句柄确认
+   * （先目录、后文件）：目录拿到读写授权之后，里面的文件句柄通常一查就是已授予，不再多弹一个框；
+   * 目录被拒时这一步还没碰文件句柄。
+   *
    * @param {DownloadTask} task
    * @param {TaskDetail | null} stored 记录的快照；没有记录为 `null`
-   * @returns {Promise<{ fileHandle: FileSystemFileHandle, owned: boolean, createdNow: boolean }>}
+   * @returns {Promise<{ fileHandle: FileSystemFileHandle, owned: boolean, createdNow: boolean, directoryHandle: FileSystemDirectoryHandle | null }>}
    * @throws {DownloadError}
    */
   async function resolveFileHandle(task, stored) {
     if (stored) {
       const fileHandle = /** @type {FileSystemFileHandle} */ (stored.fileHandle)
+      const directoryHandle =
+        stored.directLayout === 'chunked'
+          ? (stored.directoryHandle ?? null)
+          : null
+      if (directoryHandle) {
+        await ensurePermission(directoryHandle)
+      }
       await ensurePermission(fileHandle)
-      return { fileHandle, owned: stored.owned === true, createdNow: false }
+      return {
+        fileHandle,
+        owned: stored.owned === true,
+        createdNow: false,
+        directoryHandle,
+      }
     }
     if (task.fileHandle) {
       const fileHandle = task.fileHandle
@@ -891,6 +962,7 @@ export function createDownloadManager(options) {
         fileHandle,
         owned: !(await exists(fileHandle)),
         createdNow: false,
+        directoryHandle: task.directoryHandle ?? null,
       }
     }
     // 使用方自己拿着目录句柄时走目录模式，不看 `pickerMode`
@@ -900,8 +972,10 @@ export function createDownloadManager(options) {
     /** @type {FileSystemFileHandle} */
     let fileHandle
     let createdNow = false
+    /** @type {FileSystemDirectoryHandle | null} */
+    let directoryHandle = null
     if (mode === 'directory') {
-      const directoryHandle = await pickDirectoryHandle(task)
+      directoryHandle = await pickDirectoryHandle(task)
       // 先拿权限，再碰目录：权限失效时目录里不会多出任何东西
       await ensurePermission(directoryHandle)
       const opened = await openInDirectory(
@@ -916,7 +990,24 @@ export function createDownloadManager(options) {
       await ensurePermission(fileHandle)
     }
     const owned = createdNow || !(await exists(fileHandle))
-    return { fileHandle, owned, createdNow }
+    return { fileHandle, owned, createdNow, directoryHandle }
+  }
+
+  /**
+   * 生成一个 uuid：分块目录名字里的随机部分。取自 `env.crypto`，没注入时用全局的 `crypto`。
+   *
+   * @returns {string}
+   * @throws {DownloadError} `ERR_NOT_SUPPORTED`：环境里没有 `randomUUID()`
+   */
+  function randomUuid() {
+    const source = env.crypto ?? globalThis.crypto
+    if (typeof source?.randomUUID !== 'function') {
+      throw new DownloadError(
+        'ERR_NOT_SUPPORTED',
+        'crypto.randomUUID() is not available in this context',
+      )
+    }
+    return source.randomUUID()
   }
 
   /**
@@ -941,10 +1032,15 @@ export function createDownloadManager(options) {
   }
 
   /**
-   * 新建或继续一个任务：决定目标文件，向 Worker 发 `start`，应答之后任务进入运行。
+   * 新建或继续一个任务：决定目标文件与写入方式，向 Worker 发 `start`，应答之后任务进入运行。
    *
    * 清理上下文在 `start` 消息发出之前登记。请求以 `ERR_TIMEOUT` 之外的错误结束时上下文随即可删；
-   * `ERR_TIMEOUT` 时保留——迟到的应答到达时仍要能找到占位文件（`onLateReply`）。
+   * `ERR_TIMEOUT` 时保留——迟到的应答到达时仍要能找到占位文件与分块目录（`onLateReply`）。
+   *
+   * 写入方式（方案 3.6）：有记录时由记录决定，使用方给的 `writeMode` 原样下发，Worker 拿它核对是否与记录一致；
+   * 没有记录时 `requested = task.writeMode ?? 管理器选项 ?? 'direct'`，`'buffered'` 就是缓冲写盘，
+   * `'direct'` 按拿不拿得到目录句柄定落盘机制——拿得到是分块直写，分块目录在目标文件之后、发消息之前建出来；
+   * 拿不到（另存为、只给 `fileHandle`）是单文件直写，不建任何东西。
    *
    * @param {DownloadTask} task
    * @param {{ requireRecord?: boolean }} [control] `requireRecord`：没有记录时以 `ERR_TASK_NOT_FOUND` 结束（`resume()` 用）
@@ -969,6 +1065,8 @@ export function createDownloadManager(options) {
         /** @type {unknown} */ (null)
       ),
       createdNow: false,
+      partsDirectory: null,
+      partsName: null,
     }
     /** @type {number | null} `start` 请求的 `requestId`；没发出去时是 `null` */
     let requestId = null
@@ -979,22 +1077,55 @@ export function createDownloadManager(options) {
         // 此时还没有弹任何选择器
         validateFileName(task.fileName)
       }
-      const { fileHandle, owned, createdNow } = await resolveFileHandle(
-        task,
-        stored,
-      )
+      const { fileHandle, owned, createdNow, directoryHandle } =
+        await resolveFileHandle(task, stored)
       context.fileHandle = fileHandle
       context.createdNow = createdNow
       targetHandles.set(id, fileHandle)
       await assertNotInUse(id, fileHandle)
-      const promise = request(
-        'start',
-        { task: { ...task, fileHandle, owned }, defaults },
-        (issued) => {
-          requestId = issued
-          startContexts.set(issued, context)
-        },
-      )
+      /** @type {Record<string, any>} 交给 Worker 的任务描述：使用方的原始字段，加上 manager 算出的几项 */
+      const sent = { ...task, fileHandle, owned }
+      if (stored === null) {
+        const requested = task.writeMode ?? writeMode
+        /** @type {DirectLayout | undefined} */
+        let directLayout
+        if (requested === 'direct') {
+          if (directoryHandle) {
+            directLayout = 'chunked'
+            // 目录模式下目录的权限在 resolveFileHandle() 里已经确认过；「同时给两个句柄」的任务走
+            // task.fileHandle 那一支，目录句柄到这时才第一次被碰：先拿权限，再建目录
+            if (task.fileHandle) await ensurePermission(directoryHandle)
+            const partsName = partsDirectoryName(
+              /** @type {string} */ (task.fileName),
+              randomUuid(),
+            )
+            try {
+              await directoryHandle.getDirectoryHandle(partsName, {
+                create: true,
+              })
+            } catch (error) {
+              throw directoryFailure(error)
+            }
+            // 记下的是目标文件所在的目录：启动失败时对它 removeEntry(partsName)
+            context.partsDirectory = directoryHandle
+            context.partsName = partsName
+          } else {
+            // 拿不到目录句柄（另存为、只给 fileHandle）：所有字节写进目标文件这一个文件，不建任何东西
+            directLayout = 'single-file'
+          }
+        }
+        sent.writeMode = requested
+        if (directLayout !== undefined) sent.directLayout = directLayout
+        // 目录句柄与分块目录的名字只有新建的分块直写任务带
+        if (context.partsName !== null) {
+          sent.directoryHandle = directoryHandle
+          sent.partsName = context.partsName
+        }
+      }
+      const promise = request('start', { task: sent, defaults }, (issued) => {
+        requestId = issued
+        startContexts.set(issued, context)
+      })
       const result = await promise
       if (!isStartResult(result)) {
         throw new DownloadError(
@@ -1066,11 +1197,15 @@ export function createDownloadManager(options) {
   }
 
   /**
-   * 取消一个任务，清理完成后 resolve `{ fileRemoved, outcome? }`。
+   * 取消一个任务，清理完成后 resolve `{ fileRemoved, outcome?, partsRemoved? }`。
    *
    * `removeFile` 没有显式传入时等于记录的 `owned`：只有文件内容归本库所有才删（方案 3.13 第 9 条）。
    * 删文件在 Worker 里做，但读写权限要由有用户手势的主线程先拿到：这里尽力申请，没有手势或用户拒绝
    * 就降级为不删文件、只删记录（`fileRemoved: false`），不 reject——删不掉文件不该阻塞取消。
+   *
+   * 分块直写的记录另有分块目录：它是本库的内部产物，记录一删就没人认得它，所以不论 `removeFile` 是真是假
+   * 都要删，权限也就先对目录句柄确认、再对文件句柄确认（先目录、后文件）。目录的权限拿不到时同样不 reject，
+   * 降级为 `removeParts: false`，如实报告；它也不影响随后的文件权限确认。其余记录不带 `removeParts`。
    *
    * 启动中的任务 reject `ERR_ALREADY_RUNNING`：放行的 `cancel` 会先于 `start` 到达 Worker，那时没有记录，
    * 回复 `fileRemoved: false`，随后任务照常启动，取消等于没发生。
@@ -1088,7 +1223,7 @@ export function createDownloadManager(options) {
    *
    * @param {string} id
    * @param {{ removeFile?: boolean }} [options]
-   * @returns {Promise<{ fileRemoved: boolean, outcome?: 'completed' }>}
+   * @returns {Promise<CancelReply>}
    * @throws {DownloadError}
    */
   async function cancel(id, options = {}) {
@@ -1106,6 +1241,19 @@ export function createDownloadManager(options) {
     // 没有显式传入时：只有文件内容归本库所有才删
     const owned = record?.owned === true
     let removeFile = options.removeFile ?? owned
+    /** @type {boolean | undefined} 只有分块直写的记录有：分块目录删不删 */
+    let removeParts
+    if (record?.directLayout === 'chunked') {
+      // 分块目录总是要删：先拿目录的权限。拿不到就不删它、如实报告，不阻塞取消
+      removeParts = true
+      try {
+        await ensurePermission(
+          /** @type {PermDirectoryHandle} */ (record.directoryHandle),
+        )
+      } catch {
+        removeParts = false
+      }
+    }
     if (record && removeFile) {
       try {
         await ensurePermission(
@@ -1116,17 +1264,23 @@ export function createDownloadManager(options) {
         removeFile = false
       }
     }
+    /** @type {Record<string, unknown>} */
+    const payload = { id, removeFile }
+    if (removeParts !== undefined) payload.removeParts = removeParts
     try {
-      const result = await request('cancel', { id, removeFile })
+      const result = await request('cancel', payload)
       if (!isCancelReply(result)) {
         throw new DownloadError(
           'ERR_PROTOCOL',
           'The worker sent a malformed cancel reply',
         )
       }
-      /** @type {{ fileRemoved: boolean, outcome?: 'completed' }} */
+      /** @type {{ fileRemoved: boolean, outcome?: 'completed', partsRemoved?: boolean }} */
       const reply = { fileRemoved: result.fileRemoved }
       if (result.outcome !== undefined) reply.outcome = result.outcome
+      if (result.partsRemoved !== undefined) {
+        reply.partsRemoved = result.partsRemoved
+      }
       return reply
     } catch (error) {
       const failure = toDownloadError(error)
@@ -1142,7 +1296,8 @@ export function createDownloadManager(options) {
   }
 
   /**
-   * 剥离快照里不对外的 `fileHandle` 与 `owned`（Worker 的 `pause` 应答本来不带，带了也一律剥离）。
+   * 剥离快照里不对外的字段：目标文件句柄、`owned`，以及分块直写记录的目录句柄与分块目录名
+   * （Worker 的 `pause` 应答本来不带，带了也一律剥离）。写入方式、落盘机制、`savedSize`、`assembled` 原样透出。
    *
    * @param {TaskInfo} task
    * @returns {TaskInfo}
@@ -1152,6 +1307,8 @@ export function createDownloadManager(options) {
     const info = { ...task }
     delete info.fileHandle
     delete info.owned
+    delete info.directoryHandle
+    delete info.partsName
     return /** @type {TaskInfo} */ (info)
   }
 

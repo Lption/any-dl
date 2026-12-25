@@ -1,6 +1,6 @@
 {
-  "name": "large-file-download-in-web",
-  "version": "0.1.0",
+  "name": "any-dl",
+  "version": "0.2.0",
   "description": "Resumable large file download for the web: ranged parallel fetch in a Worker, IndexedDB checkpoints, direct-to-disk via File System Access API",
   "license": "MIT",
   "author": "Lption",
@@ -22,7 +22,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+ssh://git@github.com/Lption/large-file-download-in-web.git"
+    "url": "git+ssh://git@github.com/Lption/any-dl.git"
   },
   "sideEffects": [
     "./src/worker/index.js"
@@ -34,7 +34,8 @@
     "format:check": "prettier --check .",
     "typecheck": "tsc -p jsconfig.json",
     "check": "npm run lint && npm run format:check && npm run typecheck && npm run test",
-    "check:bundler": "rm -f .tmp/large-file-download-in-web-*.tgz && mkdir -p .tmp && npm pack --pack-destination .tmp && cd examples/vite && npm install --no-save --no-audit --no-fund ../../.tmp/large-file-download-in-web-*.tgz && node ../../node_modules/vite/bin/vite.js build && node ../../scripts/check-worker-bundle.mjs dist",
+    "check:bundler": "rm -f .tmp/any-dl-*.tgz && mkdir -p .tmp && npm pack --pack-destination .tmp && cd examples/vite && npm install --no-save --no-audit --no-fund ../../.tmp/any-dl-*.tgz && node ../../node_modules/vite/bin/vite.js build && node ../../scripts/check-worker-bundle.mjs dist",
+    "check:browser": "node scripts/check-browser.mjs",
     "example": "node examples/vanilla/server.mjs"
   },
   "prettier": {

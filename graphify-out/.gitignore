@@ -1,0 +1,8 @@
+# 代码图谱只提交图、报告、文件索引、建图方式和两个辅助文件；其余是缓存、备份和本机状态，换一台机器就不对。
+*
+!/.gitignore
+!/.ignore
+!/.graphify_build.json
+!/graph.json
+!/GRAPH_REPORT.md
+!/FILE_INDEX.md

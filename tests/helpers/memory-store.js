@@ -15,7 +15,10 @@ import { DownloadError } from '../../src/errors.js'
 /** @typedef {import('../../src/types.js').TaskRecord} TaskRecord */
 /** @typedef {import('../../src/types.js').ChunkRecord & { id: string }} StoredChunk */
 
-/** 任务记录里会持久化的字段，与 `storage.js` 的白名单一致；运行期的 `chunks` 不在其中 */
+/**
+ * 任务记录里会持久化的字段，与 `storage.js` 的白名单一致（16 个）；运行期的 `chunks`、`received` 不在其中。
+ * 只拷贝记录上存在的键：缓冲写盘的记录没有 `writeMode` 之外的几个新字段时，库里也就没有它们。
+ */
 const TASK_FIELDS = /** @type {(keyof TaskRecord)[]} */ ([
   'version',
   'id',
@@ -27,6 +30,12 @@ const TASK_FIELDS = /** @type {(keyof TaskRecord)[]} */ ([
   'mergedSize',
   'createdAt',
   'updatedAt',
+  'writeMode',
+  'directLayout',
+  'written',
+  'directoryHandle',
+  'partsName',
+  'assembled',
 ])
 
 /** @type {(keyof StoredChunk)[]} */
@@ -36,12 +45,16 @@ const CHUNK_FIELDS = ['id', 'start', 'end', 'blob', 'updatedAt']
  * @template T
  * @param {T} source
  * @param {(keyof T)[]} fields
+ * @param {{ onlyPresent?: boolean }} [options] 为真时只拷贝 `source` 上存在的键
  * @returns {Partial<T>}
  */
-function pick(source, fields) {
+function pick(source, fields, { onlyPresent = false } = {}) {
   /** @type {Partial<T>} */
   const out = {}
-  for (const field of fields) out[field] = source[field]
+  for (const field of fields) {
+    if (onlyPresent && !(field in /** @type {object} */ (source))) continue
+    out[field] = source[field]
+  }
   return out
 }
 
@@ -134,7 +147,9 @@ export function createMemoryStore({ log } = {}) {
         if (changes.putTask !== undefined) {
           nextTasks.set(
             changes.putTask.id,
-            /** @type {TaskRecord} */ (pick(changes.putTask, TASK_FIELDS)),
+            /** @type {TaskRecord} */ (
+              pick(changes.putTask, TASK_FIELDS, { onlyPresent: true })
+            ),
           )
         }
         if (changes.deleteTaskId !== undefined) {
