@@ -1797,15 +1797,22 @@ describe('scripts/check-browser.mjs (the parts that touch no browser)', () => {
     const noBrowser = { CHROME_BIN: join(tmpdir(), 'no-such-browser') }
 
     /**
+     * 在仓库根目录跑一遍脚本。子进程的环境以当前进程的为准，只是先去掉 `GITHUB_ACTIONS`：
+     * 注解只在它等于 `'true'` 时打，而 CI 上跑 `npm test` 时它正设着。打不打注解由各条用例
+     * 显式决定（测 CI 的行为就自己传 `'true'`），结果不看跑测试的环境。
+     *
      * @param {string[]} args
-     * @param {NodeJS.ProcessEnv} env
+     * @param {NodeJS.ProcessEnv} overrides 给脚本的环境变量，盖在当前进程的之上
      */
-    const run = (args, env) =>
-      spawnSync(process.execPath, ['scripts/check-browser.mjs', ...args], {
-        cwd: REPO_ROOT,
-        env: { ...process.env, ...env },
-        encoding: 'utf8',
-      })
+    const run = (args, overrides) => {
+      const env = { ...process.env }
+      delete env.GITHUB_ACTIONS
+      return spawnSync(
+        process.execPath,
+        ['scripts/check-browser.mjs', ...args],
+        { cwd: REPO_ROOT, env: { ...env, ...overrides }, encoding: 'utf8' },
+      )
+    }
 
     test('bad arguments: exit code 2 and a usage line, before anything is started', () => {
       const result = run(['--bogus'], noBrowser)
@@ -1828,8 +1835,22 @@ describe('scripts/check-browser.mjs (the parts that touch no browser)', () => {
     })
 
     test('in GitHub Actions the outcome is repeated as an annotation; elsewhere nothing is', () => {
-      // 注解命令只有 GitHub Actions 认：别处多打出 `::error::` 只是噪音
-      const local = run([], noBrowser)
+      // 注解命令只有 GitHub Actions 认：别处多打出 `::error::` 只是噪音。
+      // 「别处」那一遍：跑测试的进程自己带着 GITHUB_ACTIONS=true 时也要什么都不打（CI 上跑 npm test 正是如此），
+      // 所以先把它设上再跑，证明 run() 没有把它传下去；跑完恢复原样
+      const outer = process.env.GITHUB_ACTIONS
+      process.env.GITHUB_ACTIONS = 'true'
+      /** @type {ReturnType<typeof run>} */
+      let local
+      try {
+        local = run([], noBrowser)
+      } finally {
+        if (outer === undefined) {
+          delete process.env.GITHUB_ACTIONS
+        } else {
+          process.env.GITHUB_ACTIONS = outer
+        }
+      }
       assert.equal(local.status, 2, local.stderr)
       assert.equal(local.stdout, '')
       const ci = run([], { ...noBrowser, GITHUB_ACTIONS: 'true' })
