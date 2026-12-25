@@ -5,29 +5,43 @@ import { EventEmitter } from 'node:events'
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createServer } from 'node:net'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { after, before, describe, test } from 'node:test'
 
 import { CONSTANTS } from '../src/defaults.js'
 import { DownloadError } from '../src/errors.js'
 import {
+  DEFAULT_BUDGET_MS,
   PAGE_BRIDGE,
   SCENARIOS,
   UNCOVERED,
+  budgetFromEnv,
+  chromeArgs,
+  ciAnnotations,
+  connectCdp,
   createRequestLog,
+  fetchJson,
   findChrome,
   formatReport,
+  livingGroupMembers,
   pageBridge,
   parseArgs,
+  parseProcStat,
   parseRequestLine,
   selectScenarios,
+  statusOf,
   trackInFlight,
+  unfinishedResults,
+  waitUntilGone,
 } from '../scripts/check-browser.mjs'
 
 /** 仓库根目录：命令行实测在它下面跑 */
 const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url))
 /** 当前 Node 的主版本号：脚本要求 22 及以上，低于它时命令行先因为版本以 2 退出 */
 const NODE_MAJOR = Number(process.versions.node.split('.')[0])
+/** @typedef {import('../scripts/check-browser.mjs').Scenario} Scenario */
+/** @typedef {import('../scripts/check-browser.mjs').ScenarioResult} ScenarioResult */
 /** 仓库里 `src/defaults.js` 的地址：页面桥在页面里按 `/src/defaults.js` 导入它，测试传这个（`file:` 地址） */
 const DEFAULTS_URL = pathToFileURL(join(REPO_ROOT, 'src/defaults.js')).href
 
@@ -1097,6 +1111,578 @@ describe('scripts/check-browser.mjs (the parts that touch no browser)', () => {
     })
   })
 
+  describe('the browser process group', () => {
+    test('chromeArgs(): no-sandbox and disable-dev-shm-usage go together, and only when asked', () => {
+      const plain = chromeArgs('/tmp/profile', false)
+      assert.ok(plain.includes('--headless=new'))
+      assert.ok(plain.includes('--user-data-dir=/tmp/profile'))
+      assert.equal(plain.includes('--no-sandbox'), false)
+      assert.equal(plain.includes('--disable-dev-shm-usage'), false)
+      assert.equal(plain.at(-1), 'about:blank')
+      // CI 与容器里：两个一起加，各一次
+      const ci = chromeArgs('/tmp/profile', true)
+      assert.equal(ci.filter((arg) => arg === '--no-sandbox').length, 1)
+      assert.equal(
+        ci.filter((arg) => arg === '--disable-dev-shm-usage').length,
+        1,
+      )
+      assert.equal(ci.at(-1), 'about:blank')
+    })
+
+    test('parseProcStat(): reads past a process name, and refuses what it cannot read', () => {
+      // `/proc/<pid>/stat`：`pid (comm) state ppid pgrp …`
+      assert.deepEqual(parseProcStat('128 (chromium) R 38 18 18 0 -1 …'), {
+        state: 'R',
+        pgrp: '18',
+      })
+      assert.deepEqual(
+        parseProcStat('37 (Chrome (crashpad)) Z 1 18 18 0 -1 …'),
+        { state: 'Z', pgrp: '18' },
+      )
+      assert.equal(parseProcStat('not a stat line'), null)
+      assert.equal(parseProcStat('37 (chromium) Z'), null)
+    })
+
+    test('livingGroupMembers(): the living processes of the group, zombies left out', async () => {
+      /** @type {Record<string, string>} */
+      const stats = {
+        1: '1 (systemd) S 0 1 1 0 …',
+        // 主进程退出了、被托管给 PID 1 却没人收尸的辅助进程：僵尸，杀不掉，也不该算「还在」
+        37: '37 (chrome_crashpad) Z 1 18 18 0 …',
+        38: '38 (chrome_crashpad) S 1 18 18 0 …',
+        60: '60 (chromium) R 37 18 18 0 …',
+        61: '61 (chromium) R 37 99 99 0 …',
+        // 列出来之后、读到之前就退出了：读不到
+        62: '62 (chromium) R 37 18 18 0 …',
+      }
+      const listPids = async () => Object.keys(stats)
+      const readStat = async (/** @type {string} */ pid) =>
+        pid === '62' ? null : stats[pid]
+      assert.deepEqual(await livingGroupMembers(18, listPids, readStat), [
+        '38',
+        '60',
+      ])
+      assert.deepEqual(await livingGroupMembers('18', listPids, readStat), [
+        '38',
+        '60',
+      ])
+      assert.deepEqual(await livingGroupMembers(99, listPids, readStat), ['61'])
+      assert.deepEqual(await livingGroupMembers(7, listPids, readStat), [])
+      // 没有 `/proc` 可列：当作没有
+      assert.deepEqual(
+        await livingGroupMembers(18, async () => [], readStat),
+        [],
+      )
+    })
+
+    test('waitUntilGone(): stops as soon as it is gone, and gives up at the limit', async () => {
+      let checks = 0
+      const soonGone = async () => {
+        checks += 1
+        return checks < 3
+      }
+      assert.equal(await waitUntilGone(soonGone, 5 * 1000), true)
+      assert.equal(checks, 3)
+      const started = Date.now()
+      assert.equal(await waitUntilGone(() => true, 250), false)
+      assert.ok(Date.now() - started >= 240, 'it waits for the whole limit')
+      assert.equal(await waitUntilGone(() => false, 5 * 1000), true)
+    })
+  })
+
+  describe('the DevTools connection', () => {
+    /**
+     * 起一个 TCP 服务器，连接来了交给 `onConnection`；`close()` 把它连同还连着的套接字一起收掉。
+     *
+     * @param {(socket: import('node:net').Socket) => void} onConnection
+     */
+    const listen = async (onConnection) => {
+      /** @type {Set<import('node:net').Socket>} */
+      const sockets = new Set()
+      const server = createServer((socket) => {
+        sockets.add(socket)
+        socket.on('close', () => sockets.delete(socket))
+        socket.on('error', () => {})
+        onConnection(socket)
+      })
+      await new Promise((resolve) =>
+        server.listen(0, '127.0.0.1', () => resolve(undefined)),
+      )
+      return {
+        port: /** @type {import('node:net').AddressInfo} */ (server.address())
+          .port,
+        close: () => {
+          for (const socket of sockets) socket.destroy()
+          return new Promise((resolve) =>
+            server.close(() => resolve(undefined)),
+          )
+        },
+      }
+    }
+
+    test('an endpoint that takes the connection but never answers is given up at the limit', async () => {
+      const endpoint = await listen(() => {})
+      try {
+        const started = Date.now()
+        await assert.rejects(
+          fetchJson(endpoint.port, '/json/version', 200),
+          /did not answer \/json\/version within 200 ms/,
+        )
+        assert.ok(Date.now() - started < 5 * 1000)
+      } finally {
+        await endpoint.close()
+      }
+    })
+
+    test('an endpoint that answers is parsed as JSON; one that is not there is reported', async () => {
+      const body = JSON.stringify({ port: 9222 })
+      const endpoint = await listen((socket) => {
+        socket.once('data', () =>
+          socket.end(
+            `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+          ),
+        )
+      })
+      try {
+        assert.deepEqual(
+          await fetchJson(endpoint.port, '/json/version', 5 * 1000),
+          { port: 9222 },
+        )
+      } finally {
+        await endpoint.close()
+      }
+      await assert.rejects(
+        fetchJson(endpoint.port, '/json/list', 5 * 1000),
+        /is not reachable/,
+      )
+    })
+
+    /**
+     * 一个只会握手的 WebSocket 服务器：握手之后，文本帧交给 `onMessage(text, reply)`，要回什么由它用 `reply` 回。
+     *
+     * @param {(text: string, reply: (text: string) => void) => void} onMessage
+     */
+    const listenWebSocket = async (onMessage) =>
+      listen((socket) => {
+        /** @type {Buffer} */
+        let buffer = Buffer.alloc(0)
+        let upgraded = false
+        socket.on('data', (/** @type {Buffer} */ chunk) => {
+          buffer = Buffer.concat([buffer, chunk])
+          if (!upgraded) {
+            const end = buffer.indexOf('\r\n\r\n')
+            if (end < 0) return
+            const head = buffer.subarray(0, end).toString()
+            buffer = buffer.subarray(end + 4)
+            const key = /^sec-websocket-key: (.+)$/im.exec(head)?.[1].trim()
+            const accept = createHash('sha1')
+              .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+              .digest('base64')
+            socket.write(
+              `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+            )
+            upgraded = true
+          }
+          // 客户端的帧都带掩码；这里的命令都是一帧不到 126 字节的文本帧
+          while (buffer.length >= 2) {
+            const opcode = buffer[0] & 0x0f
+            const length = buffer[1] & 0x7f
+            if (length >= 126 || buffer.length < 6 + length) return
+            const mask = buffer.subarray(2, 6)
+            const payload = Buffer.alloc(length)
+            for (let i = 0; i < length; i += 1)
+              payload[i] = buffer[6 + i] ^ mask[i % 4]
+            buffer = buffer.subarray(6 + length)
+            if (opcode === 0x1) {
+              onMessage(payload.toString('utf8'), (text) => {
+                const data = Buffer.from(text)
+                const frame = Buffer.alloc(2 + data.length)
+                frame[0] = 0x81
+                frame[1] = data.length
+                data.copy(frame, 2)
+                socket.write(frame)
+              })
+            }
+          }
+        })
+      })
+
+    test('a connection whose handshake never completes is given up at the limit', async () => {
+      const endpoint = await listen(() => {})
+      try {
+        const cdp = connectCdp(
+          `ws://127.0.0.1:${endpoint.port}/devtools/browser/abc`,
+          { openTimeoutMs: 200 },
+        )
+        await assert.rejects(cdp.opened, /did not open within 200 ms/)
+        await assert.rejects(
+          cdp.send('Browser.getVersion'),
+          /did not open within 200 ms/,
+        )
+        cdp.close()
+      } finally {
+        await endpoint.close()
+      }
+    })
+
+    test('a command whose answer never comes fails at the limit; the connection stays usable', async () => {
+      const endpoint = await listenWebSocket((text, reply) => {
+        const message = JSON.parse(text)
+        if (message.method !== 'Never.answer') {
+          reply(
+            JSON.stringify({
+              id: message.id,
+              result: { echoed: message.method },
+            }),
+          )
+        }
+      })
+      try {
+        const cdp = connectCdp(
+          `ws://127.0.0.1:${endpoint.port}/devtools/page/abc`,
+          { commandTimeoutMs: 200 },
+        )
+        await cdp.opened
+        await assert.rejects(cdp.send('Never.answer'), (error) => {
+          const failure = /** @type {Error & { cdpCode?: number }} */ (error)
+          assert.equal(failure.name, 'CdpError')
+          assert.equal(failure.cdpCode, -1)
+          assert.equal(
+            failure.message,
+            'Never.answer failed: no answer within 200 ms',
+          )
+          return true
+        })
+        // 超时的那一条没人认了；连接本身没有坏，后面的命令照常有应答
+        assert.deepEqual(await cdp.send('Other.command'), {
+          echoed: 'Other.command',
+        })
+        cdp.close()
+      } finally {
+        await endpoint.close()
+      }
+    })
+  })
+
+  describe('the time limit', () => {
+    test('budgetFromEnv(): the default, an override, and a refusal of anything but a positive integer', () => {
+      assert.equal(DEFAULT_BUDGET_MS, 12 * 60 * 1000)
+      assert.equal(budgetFromEnv({}), DEFAULT_BUDGET_MS)
+      assert.equal(
+        budgetFromEnv({ CHECK_BROWSER_BUDGET_MS: '' }),
+        DEFAULT_BUDGET_MS,
+      )
+      assert.equal(budgetFromEnv({ CHECK_BROWSER_BUDGET_MS: '45000' }), 45000)
+      for (const bad of ['0', '-1', '1e5', '12 min', '99999999999999999999']) {
+        assert.throws(
+          () => budgetFromEnv({ CHECK_BROWSER_BUDGET_MS: bad }),
+          /CHECK_BROWSER_BUDGET_MS must be a positive number of milliseconds/,
+          bad,
+        )
+      }
+    })
+
+    test('unfinishedResults(): the scenario in flight is abandoned with what it measured, the rest are not run', () => {
+      /** @type {Scenario[]} */
+      const scenarios = ['A', 'B', 'C', 'D'].map((id) => ({
+        id,
+        title: `scenario ${id}`,
+        run: async () => {},
+      }))
+      const done = [
+        {
+          id: 'A',
+          title: 'scenario A',
+          ok: true,
+          notes: ['x=1'],
+          elapsedMs: 10,
+        },
+      ]
+      const running = {
+        id: 'B',
+        title: 'scenario B',
+        startedAt: 1000,
+        measured: new Map([['loadedAtPause', 52428800]]),
+      }
+      const rest = unfinishedResults(scenarios, done, running, 4000)
+      assert.deepEqual(
+        rest.map((result) => [result.id, result.status, result.ok]),
+        [
+          ['B', 'abandoned', false],
+          ['C', 'not-run', false],
+          ['D', 'not-run', false],
+        ],
+      )
+      assert.equal(
+        rest[0].error,
+        'abandoned after 3.0 s: the check ran out of its budget',
+      )
+      assert.deepEqual(rest[0].notes, ['loadedAtPause=52428800'])
+      assert.equal(rest[0].elapsedMs, 3000)
+      assert.equal(
+        rest[1].error,
+        'not run: the check ran out of its budget before it started',
+      )
+      assert.deepEqual(rest[1].notes, [])
+      assert.equal(rest[1].elapsedMs, 0)
+      // 恰好卡在两个场景之间：都是没轮到
+      assert.deepEqual(
+        unfinishedResults(scenarios, done, null, 4000).map(
+          (result) => result.status,
+        ),
+        ['not-run', 'not-run', 'not-run'],
+      )
+    })
+
+    test('formatReport(): abandoned and not-run scenarios are named, and the summary counts them', () => {
+      assert.equal(statusOf({ ok: true }), 'passed')
+      assert.equal(statusOf({ ok: false }), 'failed')
+      assert.equal(statusOf({ ok: false, status: 'not-run' }), 'not-run')
+      const report = formatReport({
+        results: [
+          { id: 'BH-1', title: 'first', ok: true, notes: [], elapsedMs: 500 },
+          {
+            id: 'BH-2',
+            title: 'second',
+            ok: false,
+            status: 'abandoned',
+            error: 'abandoned after 60.0 s: the check ran out of its budget',
+            notes: ['direct.partFiles=24'],
+            elapsedMs: 60 * 1000,
+          },
+          {
+            id: 'BH-3',
+            title: 'third',
+            ok: false,
+            status: 'not-run',
+            error: 'not run: the check ran out of its budget before it started',
+            notes: [],
+            elapsedMs: 0,
+          },
+        ],
+        elapsedMs: 61 * 1000,
+      })
+      const lines = report.split('\n')
+      assert.equal(lines[0], 'BH-1  PASS  first  (0.5 s)')
+      assert.equal(
+        lines[1],
+        'BH-2  ABANDONED  second  direct.partFiles=24  (60.0 s)',
+      )
+      assert.equal(
+        lines[2],
+        '      abandoned after 60.0 s: the check ran out of its budget',
+      )
+      assert.equal(lines[3], 'BH-3  NOT RUN  third  (0.0 s)')
+      assert.equal(
+        lines[4],
+        '      not run: the check ran out of its budget before it started',
+      )
+      assert.equal(lines[5], '')
+      assert.equal(
+        lines[6],
+        '1 of 3 scenarios passed in 61.0 s (1 abandoned, 1 not run)',
+      )
+    })
+  })
+
+  describe('the CI annotations', () => {
+    /**
+     * 把注解消息里的转义还原。
+     *
+     * @param {string} command 一行工作流命令
+     * @returns {string} 消息
+     */
+    const messageOf = (command) =>
+      command
+        .slice(command.indexOf('::', command.indexOf('::') + 2) + 2)
+        .replaceAll('%0A', '\n')
+        .replaceAll('%25', '%')
+
+    /** 一个通过的场景 */
+    const passed = (/** @type {string} */ id, /** @type {number} */ ms) => ({
+      id,
+      title: `scenario ${id}`,
+      ok: true,
+      notes: [],
+      elapsedMs: ms,
+    })
+
+    test('all passed: one notice with every scenario, its seconds and what it measured', () => {
+      const lines = ciAnnotations({
+        results: [
+          passed('BH-1', 400),
+          {
+            ...passed('BH-2', 50_800),
+            notes: ['direct.partFiles=24', 'direct.assembleMs=788'],
+          },
+        ],
+        elapsedMs: 287_600,
+        exitCode: 0,
+        browser: 'Chrome/159.0.8154.113',
+      })
+      assert.equal(lines.length, 1)
+      assert.match(lines[0], /^::notice::/)
+      assert.deepEqual(messageOf(lines[0]).split('\n'), [
+        'check-browser passed: 2 of 2 scenarios passed in 287.6 s [Chrome/159.0.8154.113]',
+        'BH-1 PASS 0.4 s',
+        'BH-2 PASS 50.8 s | direct.partFiles=24，direct.assembleMs=788',
+      ])
+      // 消息里没有裸的换行：GitHub 按行读工作流命令
+      assert.equal(lines[0].includes('\n'), false)
+    })
+
+    test('something did not pass: an error with the table, one error per scenario (at most 8), a warning for the budget', () => {
+      /** @type {ScenarioResult[]} */
+      const results = [
+        passed('BH-1', 400),
+        {
+          id: 'BH-9',
+          title: 'the 401 pause',
+          ok: false,
+          error: 'ERR_HTTP is 500, expected 401\nsecond line of the detail',
+          notes: [],
+          elapsedMs: 4400,
+        },
+        {
+          id: 'BH-10',
+          title: 'damaged part files',
+          ok: false,
+          status: 'not-run',
+          error: 'not run: the check ran out of its budget before it started',
+          notes: [],
+          elapsedMs: 0,
+        },
+      ]
+      const lines = ciAnnotations({
+        results,
+        elapsedMs: 5000,
+        exitCode: 1,
+        reason: 'Chrome (process group 20) is still running after the check',
+        budgetExceeded: true,
+      })
+      assert.equal(
+        lines[0].startsWith(
+          '::error::check-browser failed: 1 of 3 scenarios passed in 5.0 s (ran out of its budget)',
+        ),
+        true,
+      )
+      assert.deepEqual(messageOf(lines[0]).split('\n').slice(1), [
+        'BH-1 PASS 0.4 s',
+        'BH-9 FAIL 4.4 s',
+        // 多行的原因在表里只留第一行；逐场景那条里是全文
+        '   ERR_HTTP is 500, expected 401',
+        'BH-10 NOT RUN 0.0 s',
+        '   not run: the check ran out of its budget before it started',
+        'reason: Chrome (process group 20) is still running after the check',
+      ])
+      assert.equal(
+        lines[1],
+        '::warning::check-browser ran out of its budget: 1 of 3 scenarios passed; the table is in the error annotation',
+      )
+      assert.equal(
+        lines[2],
+        '::error title=BH-9 FAIL::the 401 pause%0AERR_HTTP is 500, expected 401%0Asecond line of the detail',
+      )
+      assert.equal(
+        lines[3].startsWith(
+          '::error title=BH-10 NOT RUN::damaged part files%0A',
+        ),
+        true,
+      )
+      assert.equal(lines.length, 4)
+    })
+
+    test('at most 8 errors per scenario, so that with the summary it stays under the 10 GitHub shows per step', () => {
+      const results = Array.from({ length: 14 }, (_, k) => ({
+        id: `BH-${k + 1}`,
+        title: `scenario ${k + 1}`,
+        ok: false,
+        error: 'nope',
+        notes: [],
+        elapsedMs: 10,
+      }))
+      const lines = ciAnnotations({ results, elapsedMs: 100, exitCode: 1 })
+      const errors = lines.filter((line) => line.startsWith('::error'))
+      // 总结那条 + 逐场景 8 条；没排上的那 6 个在总结的表里
+      assert.equal(errors.length, 9)
+      assert.equal(
+        lines.filter((l) => l.startsWith('::error title=')).length,
+        8,
+      )
+      for (const result of results) {
+        assert.ok(messageOf(lines[0]).includes(`${result.id} FAIL`), result.id)
+      }
+    })
+
+    test('a long table drops what was measured first, and is clipped after that', () => {
+      const big = (/** @type {number} */ k) => ({
+        ...passed(`BH-${k}`, 1000),
+        notes: [`${k}=${'x'.repeat(400)}`],
+      })
+      const lines = ciAnnotations({
+        results: Array.from({ length: 16 }, (_, k) => big(k + 1)),
+        elapsedMs: 1000,
+        exitCode: 0,
+      })
+      assert.equal(lines.length, 1)
+      assert.equal(messageOf(lines[0]).includes('xxxx'), false)
+      const huge = ciAnnotations({
+        // 200 个场景：去掉量到的数字之后每行仍有二十来个字符，还是超过上限
+        results: Array.from({ length: 200 }, (_, k) => ({
+          ...passed(`BH-${k + 1}`, 1000),
+          notes: Array.from(
+            { length: 40 },
+            (_, n) => `m${n}=${'y'.repeat(200)}`,
+          ),
+        })),
+        elapsedMs: 1000,
+        exitCode: 1,
+      })
+      // 去掉量到的数字之后仍然太长：在转义之后的文本上截到上限，末尾另起一行写省略号
+      assert.ok(huge[0].length <= '::error::'.length + 3000)
+      assert.ok(huge[0].endsWith('%0A…'), huge[0].slice(-20))
+    })
+
+    test('could not run: a single error saying why', () => {
+      assert.deepEqual(
+        ciAnnotations({
+          results: [],
+          elapsedMs: 0,
+          exitCode: 2,
+          reason: 'check-browser cannot find a browser',
+        }),
+        [
+          '::error::check-browser could not run: check-browser cannot find a browser',
+        ],
+      )
+    })
+
+    test('percent signs are escaped, in the summary and in the per-scenario errors', () => {
+      const [summary, note] = ciAnnotations({
+        results: [
+          {
+            id: 'BH-1',
+            title: '100% sure',
+            ok: false,
+            error: 'progress is 50%, not 100%',
+            notes: ['ratio=3%'],
+            elapsedMs: 10,
+          },
+        ],
+        elapsedMs: 10,
+        exitCode: 1,
+      })
+      assert.equal(summary.includes('3%25'), true)
+      // 没有不成对的 `%`：每一个后面都跟着两位十六进制
+      assert.doesNotMatch(summary, /%(?![0-9A-F]{2})/)
+      assert.equal(
+        messageOf(summary).split('\n')[2],
+        '   progress is 50%, not 100%',
+      )
+      assert.equal(messageOf(note), '100% sure\nprogress is 50%, not 100%')
+    })
+  })
+
   describe('the command line', () => {
     /** 一个不存在的浏览器路径：命令行测试无论走到哪一步都不该真的起浏览器 */
     const noBrowser = { CHROME_BIN: join(tmpdir(), 'no-such-browser') }
@@ -1130,6 +1716,35 @@ describe('scripts/check-browser.mjs (the parts that touch no browser)', () => {
         // Node 20：先卡在版本上（库的下限仍是 20.3，只有这个检查要 22）
         assert.match(result.stderr, /needs Node 22 or newer/)
       }
+    })
+
+    test('in GitHub Actions the outcome is repeated as an annotation; elsewhere nothing is', () => {
+      // 注解命令只有 GitHub Actions 认：别处多打出 `::error::` 只是噪音
+      const local = run([], noBrowser)
+      assert.equal(local.status, 2, local.stderr)
+      assert.equal(local.stdout, '')
+      const ci = run([], { ...noBrowser, GITHUB_ACTIONS: 'true' })
+      assert.equal(ci.status, 2, ci.stderr)
+      assert.match(ci.stdout, /^::error::check-browser could not run: /)
+      assert.equal(
+        ci.stdout.split('\n').filter((line) => line !== '').length,
+        1,
+      )
+    })
+
+    test('a bad CHECK_BROWSER_BUDGET_MS is refused with exit code 2, before anything is started', () => {
+      // 顺序上浏览器在先：这里给一个「找得到」的假可执行文件，才能走到读预算那一步；它不是真的浏览器，
+      // 起不来也只是以 2 退出，不会挂住（脚本起浏览器有自己的上限）
+      const fake = put('not-really-chrome', true)
+      const result = run([], {
+        CHROME_BIN: fake,
+        CHECK_BROWSER_BUDGET_MS: 'soon',
+      })
+      assert.equal(result.status, 2, result.stderr)
+      assert.match(
+        result.stderr,
+        /CHECK_BROWSER_BUDGET_MS must be a positive number of milliseconds/,
+      )
     })
   })
 })

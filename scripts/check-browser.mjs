@@ -5,12 +5,19 @@
  *
  *   node scripts/check-browser.mjs [--quick] [--screenshot <路径>]
  *
- * 环境变量：`CHROME_BIN`（浏览器的可执行文件，缺省按平台探测）、`CHROME_NO_SANDBOX=1`（加 `--no-sandbox`，CI 用）。
- * 退出码：0 全部通过；1 有场景失败；2 跑不起来（找不到浏览器、Node 低于 22、参数不对）——不悄悄跳过。
+ * 环境变量：`CHROME_BIN`（浏览器的可执行文件，缺省按平台探测）、`CHROME_NO_SANDBOX=1`（加 `--no-sandbox` 与
+ * `--disable-dev-shm-usage`，CI 与容器里用）、`CHECK_BROWSER_BUDGET_MS`（整条检查的总时限，毫秒，缺省 12 分钟）。
+ * 退出码：0 全部通过；1 有场景没通过、超出了总时限、或者收场没收干净；2 跑不起来（找不到浏览器、Node 低于 22、参数不对）——
+ * 不悄悄跳过。
+ *
+ * 总时限：场景开跑之后计，超过 `CHECK_BROWSER_BUDGET_MS` 就不再等——打出已有的结果（跑完的、跑到一半的、还没跑的），
+ * 收场，以 1 退出。收场之后进程若还活着（哪一步没收干净），几秒后也强制退出。两头都不给「无声地挂到 CI 的作业超时」留路。
+ * CI 上（`GITHUB_ACTIONS=true`）另把场景结果表与关键计时打成注解（`::notice::`、`::error::`、`::warning::`），
+ * 读不到日志的人经公开接口也看得到结论。
  *
  * 演示服务器（`examples/vanilla/server.mjs`）在本进程里起一个随机端口；Chrome 用临时目录当 `--user-data-dir`、按进程组启动，
- * 结束时整组终止并核对没有遗留，不动用户自己开着的 Chrome。页面里的目录选择器与另存为对话框被替换成 OPFS（源私有文件系统）
- * 的句柄：OPFS 根目录充当用户选的目录。
+ * 结束时整组终止并核对没有遗留（Chrome 的辅助进程比主进程晚走几毫秒，等它们），不动用户自己开着的 Chrome。页面里的目录选择器
+ * 与另存为对话框被替换成 OPFS（源私有文件系统）的句柄：OPFS 根目录充当用户选的目录。
  *
  * 文件分六段：1 找浏览器；2 参数与报告；3 演示服务器与请求记录；4 启动与连接；5 页面桥；6 场景表（连同运行器与命令行
  * 入口）。第 1、2、3 段和场景表是不碰浏览器、也不起进程的数据或纯函数，页面桥在假的 OPFS 上也能直接调，
@@ -19,7 +26,7 @@
 
 import { spawn } from 'node:child_process'
 import { accessSync, constants as fsConstants } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { get } from 'node:http'
 import { tmpdir } from 'node:os'
 import { delimiter, isAbsolute, join, resolve } from 'node:path'
@@ -162,6 +169,28 @@ const QUICK_SKIP = new Set(['BH-2'])
 const USAGE =
   'usage: node scripts/check-browser.mjs [--quick] [--screenshot <path>]'
 
+/** 整条检查的总时限（缺省）：超过就拿着已有的结果收场退出。本机完整一遍不到 5 分钟，CI 的作业上限是 30 分钟 */
+export const DEFAULT_BUDGET_MS = 12 * 60 * 1000
+
+/**
+ * 整条检查的总时限：环境变量 `CHECK_BROWSER_BUDGET_MS` 给了正整数（毫秒）就用它，没给就用缺省的；给了但不是正整数是错。
+ *
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {number}
+ * @throws {Error}
+ */
+export function budgetFromEnv(env = process.env) {
+  const raw = env.CHECK_BROWSER_BUDGET_MS
+  if (raw === undefined || raw === '') return DEFAULT_BUDGET_MS
+  const value = Number(raw)
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(
+      `CHECK_BROWSER_BUDGET_MS must be a positive number of milliseconds, got ${JSON.stringify(raw)}`,
+    )
+  }
+  return value
+}
+
 /**
  * 解析命令行参数。只认 `--quick` 与 `--screenshot <路径>`，其余一律不对。
  *
@@ -233,11 +262,31 @@ export const UNCOVERED = Object.freeze([
  * @property {string} id
  * @property {string} title
  * @property {boolean} ok
- * @property {string} [error] 失败原因
+ * @property {'passed' | 'failed' | 'abandoned' | 'not-run'} [status] 结论。没给时按 `ok` 是「通过」或「失败」。
+ *   `abandoned` 是跑到一半时总时限到了，`not-run` 是总时限到了还没轮到它；这两种 `ok` 都是假
+ * @property {string} [error] 没通过的原因
  * @property {string} [detail] 失败时的现场
  * @property {string[]} notes 只记录不断言的量到的数字
  * @property {number} elapsedMs
  */
+
+/** 四种结论在报告里的写法 */
+const VERDICTS = Object.freeze({
+  passed: 'PASS',
+  failed: 'FAIL',
+  abandoned: 'ABANDONED',
+  'not-run': 'NOT RUN',
+})
+
+/**
+ * 一个场景的结论：给了 `status` 就用它，否则看 `ok`。
+ *
+ * @param {Pick<ScenarioResult, 'ok' | 'status'>} result
+ * @returns {'passed' | 'failed' | 'abandoned' | 'not-run'}
+ */
+export function statusOf(result) {
+  return result.status ?? (result.ok ? 'passed' : 'failed')
+}
 
 /**
  * 把结果排成报告：每个场景一行（编号、结论、量到的数字）→ 汇总 → 「未覆盖」清单。
@@ -248,13 +297,13 @@ export const UNCOVERED = Object.freeze([
 export function formatReport({ results, elapsedMs, uncovered = UNCOVERED }) {
   const lines = []
   for (const result of results) {
-    const verdict = result.ok ? 'PASS' : 'FAIL'
+    const status = statusOf(result)
     const measured =
       result.notes.length > 0 ? `  ${result.notes.join('；')}` : ''
     lines.push(
-      `${result.id}  ${verdict}  ${result.title}${measured}  (${(result.elapsedMs / 1000).toFixed(1)} s)`,
+      `${result.id}  ${VERDICTS[status]}  ${result.title}${measured}  (${(result.elapsedMs / 1000).toFixed(1)} s)`,
     )
-    if (!result.ok && result.error) {
+    if (status !== 'passed' && result.error) {
       lines.push(`      ${result.error}`)
       if (result.detail) {
         for (const line of result.detail.split('\n'))
@@ -262,15 +311,162 @@ export function formatReport({ results, elapsedMs, uncovered = UNCOVERED }) {
       }
     }
   }
-  const failed = results.filter((result) => !result.ok).length
+  const count = (/** @type {ReturnType<typeof statusOf>} */ status) =>
+    results.filter((result) => statusOf(result) === status).length
+  const passed = count('passed')
+  const unfinished = count('abandoned') + count('not-run')
   lines.push('')
   lines.push(
-    `${results.length - failed} of ${results.length} scenarios passed in ${(elapsedMs / 1000).toFixed(1)} s`,
+    `${passed} of ${results.length} scenarios passed in ${(elapsedMs / 1000).toFixed(1)} s${
+      unfinished > 0
+        ? ` (${count('abandoned')} abandoned, ${count('not-run')} not run)`
+        : ''
+    }`,
   )
   lines.push('')
   lines.push('未覆盖（本检查跑不到、如实列出的部分）：')
   for (const item of uncovered) lines.push(`- ${item}`)
   return lines.join('\n')
+}
+
+/**
+ * 一次检查的结论，注解从它生成。
+ *
+ * @typedef {object} Summary
+ * @property {ScenarioResult[]} results
+ * @property {number} elapsedMs
+ * @property {number} exitCode
+ * @property {string} [reason] 跑不起来、收场没收干净的原因
+ * @property {boolean} [budgetExceeded] 超出了总时限
+ * @property {string} [browser] 浏览器的版本串
+ */
+
+/** 一条注解消息的上限（字符）：GitHub 那边的硬上限比它大，留出余量 */
+const ANNOTATION_MAX_CHARS = 3000
+/** 逐场景的 error 注解最多几条：加上总结那条，不超过 GitHub 每一步 10 条 error 的上限 */
+const MAX_ERROR_NOTES = 8
+
+/**
+ * 注解消息里的转义：`%`、回车、换行。
+ *
+ * @param {string} message
+ * @returns {string}
+ */
+function escapeAnnotation(message) {
+  return message
+    .replaceAll('%', '%25')
+    .replaceAll('\r', '%0D')
+    .replaceAll('\n', '%0A')
+}
+
+/**
+ * 截到 `max` 个字符，截了的话末尾是省略号。
+ *
+ * @param {string} text
+ * @param {number} max
+ * @returns {string}
+ */
+function clip(text, max) {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text
+}
+
+/**
+ * 把转义之后的注解消息截到 `max` 个字符以内：转义会让它变长，所以上限要在转义之后的文本上卡。
+ * 截了的话另起一行写省略号，并且不留半个转义序列（`%0A` 被截成 `%0` 的话页面上就原样显示出来了）。
+ *
+ * @param {string} escaped
+ * @param {number} max
+ * @returns {string}
+ */
+function clipEscaped(escaped, max) {
+  if (escaped.length <= max) return escaped
+  const head = escaped.slice(0, max - 5).replace(/%[0-9A-F]?$/, '')
+  return `${head}%0A…`
+}
+
+/**
+ * GitHub Actions 的注解命令。读不到作业日志的人只能看注解，所以把场景结果表与关键计时放在这里：
+ * - 一条总结：全部通过是 `::notice::`，有没通过的是 `::error::`。每行一个场景（编号、结论、秒数、量到的数字），
+ *   没通过的另起一行写原因；
+ * - 每个没通过的场景另有一条 `::error::`（编号在标题里，正文是标题与原因），最多 `MAX_ERROR_NOTES` 条；
+ * - 超出了总时限另有一条 `::warning::`。
+ * GitHub 每一步只收 10 条 error、10 条 warning 注解，所以条数收着；消息太长会被截掉，所以先去量到的数字、再截行。
+ * 只在 CI 上打（`main()` 看 `GITHUB_ACTIONS`）；这里只生成文本，导出只为测试。
+ *
+ * @param {Summary} summary
+ * @returns {string[]} 每一条是一行工作流命令
+ */
+export function ciAnnotations(summary) {
+  const {
+    results,
+    elapsedMs,
+    exitCode,
+    reason,
+    budgetExceeded = false,
+    browser,
+  } = summary
+  const failed = results.filter((result) => statusOf(result) !== 'passed')
+  const passed = results.length - failed.length
+  const seconds = (/** @type {number} */ ms) => `${(ms / 1000).toFixed(1)} s`
+  /** @type {string[]} */
+  const lines = []
+  const head =
+    results.length === 0
+      ? `check-browser ${exitCode === 2 ? 'could not run' : 'failed before any scenario finished'}: ${reason ?? 'unknown reason'}`
+      : `check-browser ${exitCode === 0 ? 'passed' : 'failed'}: ${passed} of ${results.length} scenarios passed in ${seconds(elapsedMs)}${budgetExceeded ? ' (ran out of its budget)' : ''}${browser === undefined ? '' : ` [${browser}]`}`
+  /**
+   * 结果表的各行；`brief` 为真时不带量到的数字。
+   *
+   * @param {boolean} brief
+   * @returns {string[]}
+   */
+  const rows = (brief) => {
+    /** @type {string[]} */
+    const out = []
+    for (const result of results) {
+      const status = statusOf(result)
+      out.push(
+        `${result.id} ${VERDICTS[status]} ${seconds(result.elapsedMs)}${!brief && result.notes.length > 0 ? ` | ${result.notes.join('，')}` : ''}`,
+      )
+      // 多行的原因只留第一行：表里一个场景占一行
+      if (status !== 'passed' && result.error) {
+        out.push(`   ${clip(result.error.split('\n')[0], 240)}`)
+      }
+    }
+    if (reason !== undefined && results.length > 0) {
+      out.push(`reason: ${clip(reason, 300)}`)
+    }
+    return out
+  }
+  /** @type {string} */
+  let message = [head, ...rows(false)].join('\n')
+  if (message.length > ANNOTATION_MAX_CHARS) {
+    message = [head, ...rows(true)].join('\n')
+  }
+  lines.push(
+    `::${exitCode === 0 ? 'notice' : 'error'}::${clipEscaped(escapeAnnotation(message), ANNOTATION_MAX_CHARS)}`,
+  )
+  if (budgetExceeded) {
+    lines.push(
+      `::warning::check-browser ran out of its budget: ${passed} of ${results.length} scenarios passed; the table is in the error annotation`,
+    )
+  }
+  for (const result of failed.slice(0, MAX_ERROR_NOTES)) {
+    lines.push(
+      `::error title=${result.id} ${VERDICTS[statusOf(result)]}::${clipEscaped(escapeAnnotation(`${result.title}\n${result.error ?? ''}`), 600)}`,
+    )
+  }
+  return lines
+}
+
+/**
+ * 把结论打成注解，只在 CI 上（`GITHUB_ACTIONS=true`）；别处什么都不打。
+ *
+ * @param {Summary} summary
+ */
+function annotate(summary) {
+  if (process.env.GITHUB_ACTIONS !== 'true') return
+  for (const line of ciAnnotations(summary)) console.log(line)
 }
 
 /* ---------------------------------- 3 演示服务器与请求记录 ---------------------------------- */
@@ -382,6 +578,14 @@ export function trackInFlight(server) {
 
 /* ---------------------------------- 4 启动与连接 ---------------------------------- */
 
+/** 等 DevTools 的 HTTP 应答、等 WebSocket 握手完成 */
+const CONNECT_TIMEOUT_MS = 10 * 1000
+/**
+ * 一条 DevTools 命令等应答的上限（最后一道）：页面里算一次 1200 MiB 的 sha-256 要好几秒，慢的运行器上更久，所以给得宽；
+ * 它只防「应答永远不来」（页面卡死、目标崩了），正常的等待都远在它之内；调用处自己给的更短上限照旧生效
+ */
+const COMMAND_TIMEOUT_MS = 120 * 1000
+
 /**
  * DevTools 协议的错误应答。
  */
@@ -402,12 +606,15 @@ class CdpError extends Error {
 /**
  * `GET http://127.0.0.1:<port><path>`，按 JSON 解析应答（DevTools 的 `/json/version`、`/json/list`）。
  *
+ * 连上了却一直不应答（Chrome 忙不过来、卡住了）也不能把检查挂住：套接字上 `timeoutMs` 没有动静就断开。导出只为测试。
+ *
  * @param {number} port
  * @param {string} path
+ * @param {number} [timeoutMs]
  * @returns {Promise<any>}
- * @throws {Error} 连不上或应答不是 JSON
+ * @throws {Error} 连不上、不应答，或应答不是 JSON
  */
-function fetchJson(port, path) {
+export function fetchJson(port, path, timeoutMs = CONNECT_TIMEOUT_MS) {
   return new Promise((resolvePromise, reject) => {
     const request = get({ host: '127.0.0.1', port, path }, (response) => {
       /** @type {Uint8Array[]} */
@@ -427,6 +634,13 @@ function fetchJson(port, path) {
         }
       })
     })
+    request.setTimeout(timeoutMs, () =>
+      request.destroy(
+        new Error(
+          `the DevTools endpoint did not answer ${path} within ${timeoutMs} ms`,
+        ),
+      ),
+    )
     request.on('error', (error) =>
       reject(
         new Error(`the DevTools endpoint is not reachable: ${String(error)}`),
@@ -482,12 +696,20 @@ class Session {
  */
 
 /**
- * 连上一个 DevTools 协议地址。
+ * 连上一个 DevTools 协议地址。握不上手、命令没有应答，都各有上限（`openTimeoutMs`、`commandTimeoutMs`）：DevTools 那头
+ * 卡死、目标崩了的时候，等它的人以错误结束，而不是把检查挂住。导出只为测试。
  *
  * @param {string} url `webSocketDebuggerUrl`
+ * @param {{ openTimeoutMs?: number, commandTimeoutMs?: number }} [timeouts]
  * @returns {Cdp}
  */
-function connectCdp(url) {
+export function connectCdp(
+  url,
+  {
+    openTimeoutMs = CONNECT_TIMEOUT_MS,
+    commandTimeoutMs = COMMAND_TIMEOUT_MS,
+  } = {},
+) {
   const Socket = globalThis.WebSocket
   const socket = new Socket(url)
   /** @type {Map<number, { method: string, resolve: (value: any) => void, reject: (error: Error) => void }>} */
@@ -507,11 +729,26 @@ function connectCdp(url) {
 
   /** @type {Promise<void>} */
   const opened = new Promise((resolvePromise, reject) => {
-    socket.addEventListener('open', () => resolvePromise())
-    socket.addEventListener('error', () =>
-      reject(new Error(`could not connect to the DevTools endpoint ${url}`)),
-    )
+    // 连不上、或者一直握不上手，都不能把检查挂住
+    const timer = setTimeout(() => {
+      reject(
+        new Error(
+          `the DevTools connection did not open within ${openTimeoutMs} ms`,
+        ),
+      )
+      // 还在连的那一头也收掉，不留句柄。它会再报一个「连不上」，没人听
+      socket.close()
+    }, openTimeoutMs)
+    socket.addEventListener('open', () => {
+      clearTimeout(timer)
+      resolvePromise()
+    })
+    socket.addEventListener('error', () => {
+      clearTimeout(timer)
+      reject(new Error(`could not connect to the DevTools endpoint ${url}`))
+    })
     socket.addEventListener('close', () => {
+      clearTimeout(timer)
       closed = true
       failPending('the DevTools connection is closed')
     })
@@ -544,7 +781,30 @@ function connectCdp(url) {
       const message = { id, method, params }
       if (sessionId !== undefined) message.sessionId = sessionId
       return new Promise((resolvePromise, reject) => {
-        pending.set(id, { method, resolve: resolvePromise, reject })
+        // 应答不来（页面卡死、目标崩了）就以错误结束这一条，不让等它的人永远等下去；迟到的应答没人认，丢掉
+        const timer = setTimeout(() => {
+          pending.delete(id)
+          reject(
+            new CdpError(
+              {
+                code: -1,
+                message: `no answer within ${commandTimeoutMs} ms`,
+              },
+              method,
+            ),
+          )
+        }, commandTimeoutMs)
+        pending.set(id, {
+          method,
+          resolve: (/** @type {any} */ value) => {
+            clearTimeout(timer)
+            resolvePromise(value)
+          },
+          reject: (/** @type {Error} */ error) => {
+            clearTimeout(timer)
+            reject(error)
+          },
+        })
         socket.send(JSON.stringify(message))
       })
     },
@@ -665,6 +925,17 @@ const READY_TIMEOUT_MS = 20 * 1000
 const START_TIMEOUT_MS = 30 * 1000
 /** `Browser.close` 之后等进程自己退出的上限，超过就按进程组强杀 */
 const EXIT_TIMEOUT_MS = 5 * 1000
+/**
+ * 浏览器进程退出之后，等它的进程组空掉的上限：Chrome 的辅助进程（崩溃上报器那一类）比主进程晚走几毫秒，
+ * 等不到就整组强杀再等同样长。本机与 Linux 容器里实测都是几十毫秒之内
+ */
+const GROUP_EXIT_TIMEOUT_MS = 2 * 1000
+/** 场景失败之后收现场时，每一项的上限 */
+const STATE_PROBE_TIMEOUT_MS = 3 * 1000
+/** 收场时关浏览器、关演示服务器各有的上限 */
+const CLEANUP_TIMEOUT_MS = 30 * 1000
+/** 收场完之后，进程若还活着，再等这么久就强制退出 */
+const STRAY_EXIT_MS = 5 * 1000
 /** 留着的 Chrome stderr 行数 */
 const STDERR_LINES = 30
 
@@ -845,12 +1116,14 @@ function createTab(cdp, sessionId, targetId) {
 
 /**
  * 启动 Chrome 的参数：无头、随机调试端口、临时用户目录；去掉首次运行与后台联网。
+ * `noSandbox` 为真时（CI、容器）另加 `--no-sandbox` 与 `--disable-dev-shm-usage`：后一个让 Chrome 不把共享内存放在
+ * `/dev/shm` 里，容器里它常常只有 64 MB，Chrome 自己的文档让容器里一律加上。导出只为测试。
  *
  * @param {string} userDataDir
  * @param {boolean} noSandbox
  * @returns {string[]}
  */
-function chromeArgs(userDataDir, noSandbox) {
+export function chromeArgs(userDataDir, noSandbox) {
   return [
     '--headless=new',
     '--remote-debugging-port=0',
@@ -863,18 +1136,86 @@ function chromeArgs(userDataDir, noSandbox) {
     '--disable-sync',
     '--mute-audio',
     '--window-size=1280,1000',
-    ...(noSandbox ? ['--no-sandbox'] : []),
+    ...(noSandbox ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
     'about:blank',
   ]
 }
 
 /**
- * 进程组还在不在（信号 0 只探测、不发送）。
+ * `/proc/<pid>/stat` 的开头几个字段：`pid (comm) state ppid pgrp …`。进程名里可以有空格和括号，所以从最后一个 `)` 之后开始切。
+ * 读不懂时是 `null`。
+ *
+ * @typedef {{ state: string, pgrp: string }} ProcStat
+ */
+
+/**
+ * 解析一行 `/proc/<pid>/stat`。
+ *
+ * @param {string} text
+ * @returns {ProcStat | null}
+ */
+export function parseProcStat(text) {
+  const end = text.lastIndexOf(')')
+  if (end < 0) return null
+  const [state, , pgrp] = text.slice(end + 2).split(' ')
+  if (state === undefined || pgrp === undefined) return null
+  return { state, pgrp }
+}
+
+/**
+ * `/proc` 下的进程号；没有 `/proc` 时是空数组。
+ *
+ * @returns {Promise<string[]>}
+ */
+const listProc = async () =>
+  (await readdir('/proc').catch(() => [])).filter((name) => /^\d+$/.test(name))
+
+/**
+ * 一个进程的 `stat`；读不到（进程刚退出）时是 `null`。
+ *
+ * @param {string} pid
+ * @returns {Promise<string | null>}
+ */
+const readProcStat = (pid) =>
+  readFile(`/proc/${pid}/stat`, 'utf8').catch(() => null)
+
+/**
+ * Linux 上，一个进程组里还活着的进程号：按 `/proc` 逐个看，僵尸不算。Chrome 的辅助进程（崩溃上报器那一类）比主进程
+ * 晚退出几毫秒，先被托管给 PID 1、由它来收尸；PID 1 不收尸的容器里它们会一直以僵尸挂着，而僵尸既杀不掉、也不再占任何资源。
+ * 把它们算成「还活着」的话，收场永远收不干净。
+ *
+ * @param {number | string} pgid 进程组号
+ * @param {() => Promise<string[]>} [listPids] 列出进程号（测试传假的）
+ * @param {(pid: string) => Promise<string | null>} [readStat] 读一个进程的 `stat`（测试传假的）
+ * @returns {Promise<string[]>}
+ */
+export async function livingGroupMembers(
+  pgid,
+  listPids = listProc,
+  readStat = readProcStat,
+) {
+  /** @type {string[]} */
+  const living = []
+  for (const pid of await listPids()) {
+    const stat = parseProcStat(String(await readStat(pid)))
+    if (stat !== null && stat.pgrp === String(pgid) && stat.state !== 'Z') {
+      living.push(pid)
+    }
+  }
+  return living
+}
+
+/**
+ * 进程组还在不在（还有没有活着的进程）。Linux 上看 `/proc`（僵尸不算，见 `livingGroupMembers()`）；
+ * 没有 `/proc` 的平台（macOS）只能问内核这个组里还有没有进程（信号 0 只探测、不发送）。
  *
  * @param {number} pid 进程组首进程的 pid
- * @returns {boolean}
+ * @returns {Promise<boolean>}
  */
-function groupAlive(pid) {
+async function groupAlive(pid) {
+  if (process.platform === 'linux') {
+    return (await livingGroupMembers(pid)).length > 0
+  }
   try {
     process.kill(-pid, 0)
     return true
@@ -883,6 +1224,22 @@ function groupAlive(pid) {
       return false
     }
     throw error
+  }
+}
+
+/**
+ * 轮询到 `alive()` 为假为止，到上限为止；不在了是 `true`。导出只为测试。
+ *
+ * @param {() => boolean | Promise<boolean>} alive
+ * @param {number} timeoutMs
+ * @returns {Promise<boolean>}
+ */
+export async function waitUntilGone(alive, timeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    if (!(await alive())) return true
+    if (Date.now() >= deadline) return false
+    await sleep(50)
   }
 }
 
@@ -955,15 +1312,9 @@ export async function launchBrowser(chromePath, { noSandbox = false } = {}) {
   })
   let hasExited = false
   let spawnError = /** @type {Error | null} */ (null)
-  const exit = new Promise(
-    (
-      /** @type {(value: { code: number | null, signal: NodeJS.Signals | null }) => void} */ resolve,
-    ) =>
-      child.once('exit', (code, signal) => {
-        hasExited = true
-        resolve({ code, signal })
-      }),
-  )
+  child.once('exit', () => {
+    hasExited = true
+  })
   child.once('error', (error) => {
     // 没起起来（可执行文件不对之类）：没有这个进程，也就没有退出事件
     spawnError = error
@@ -981,6 +1332,15 @@ export async function launchBrowser(chromePath, { noSandbox = false } = {}) {
   /** 收场只做一次：终止信号与正常的 `finally` 可能都要收场 */
   let closing = null
 
+  /** 整组强杀；没有进程号（没起起来）、组已经不在了，都不算错 */
+  const killGroup = () => {
+    if (child.pid === undefined) return
+    try {
+      process.kill(-child.pid, 'SIGKILL')
+    } catch {
+      // 组已经不在了
+    }
+  }
   const closeOnce = async () => {
     if (cdp !== null && !hasExited) {
       // 先客气地关：让 Chrome 自己收尾
@@ -990,32 +1350,32 @@ export async function launchBrowser(chromePath, { noSandbox = false } = {}) {
         'Browser.close',
       ).catch(() => {})
     }
-    // 没起起来（`spawn` 出错）时没有进程可等；进程组还在才整组强杀
-    if (!hasExited && child.pid !== undefined) {
-      const gone = await withTimeout(
-        exit.then(() => true),
-        EXIT_TIMEOUT_MS,
-        'the browser to exit',
-      ).catch(() => false)
-      if (!gone) {
-        try {
-          process.kill(-child.pid, 'SIGKILL')
-        } catch {
-          // 组已经不在了
-        }
-        await withTimeout(
-          exit.then(() => true),
-          EXIT_TIMEOUT_MS,
-          'the browser to exit',
-        ).catch(() => false)
-      }
+    const pid = child.pid
+    // 没起起来（`spawn` 出错）时没有进程号，也就没有进程可收；主进程还在就等它，等不到整组强杀再等
+    if (
+      pid !== undefined &&
+      !(await waitUntilGone(() => hasExited, EXIT_TIMEOUT_MS))
+    ) {
+      killGroup()
+      await waitUntilGone(() => hasExited, EXIT_TIMEOUT_MS)
     }
     cdp?.close()
-    if (child.pid !== undefined && groupAlive(child.pid)) {
-      throw new Error(
-        `Chrome (process group ${child.pid}) is still running after the check`,
-      )
+    // 主进程退出了，组里往往还有几个辅助进程在收尾：Linux 上 Chrome 一退它们还要几十毫秒，立刻核对十次有九次还有残留
+    // （CI 上就是这么报的「still running」）。等它们自己走，等不到就整组强杀再等，还不走才算没收干净
+    if (pid !== undefined) {
+      const groupIsAlive = () => groupAlive(pid)
+      if (!(await waitUntilGone(groupIsAlive, GROUP_EXIT_TIMEOUT_MS))) {
+        killGroup()
+        await waitUntilGone(groupIsAlive, GROUP_EXIT_TIMEOUT_MS)
+      }
+      if (await groupIsAlive()) {
+        throw new Error(
+          `Chrome (process group ${pid}) is still running after the check`,
+        )
+      }
     }
+    // stderr 的管道：Chrome 的辅助进程也可能拿着写端，不等它
+    child.stderr?.destroy()
     await rm(userDataDir, { recursive: true, force: true })
   }
   const close = () => {
@@ -3502,7 +3862,13 @@ async function collectState(h) {
    */
   const tryPart = async (label, probe) => {
     try {
-      parts.push(`${label}: ${JSON.stringify(await probe())}`)
+      // 每一项有上限：页面卡死、目标崩了的时候，不能让收现场把检查挂住
+      const value = await withTimeout(
+        Promise.resolve().then(probe),
+        STATE_PROBE_TIMEOUT_MS,
+        'no answer',
+      )
+      parts.push(`${label}: ${JSON.stringify(value)}`)
     } catch (error) {
       parts.push(
         `${label}: <not available: ${error instanceof Error ? error.message : String(error)}>`,
@@ -3540,6 +3906,55 @@ async function collectState(h) {
 }
 
 /**
+ * 此刻在跑的那个场景：编号、标题、开始的时间、到那时量到的数字。总时限到了的时候，报告要说出它跑到了哪儿。
+ * 没有场景在跑时是 `null`。
+ *
+ * @typedef {object} RunningScenario
+ * @property {string} id
+ * @property {string} title
+ * @property {number} startedAt
+ * @property {Map<string, string | number>} measured
+ */
+
+/** @type {RunningScenario | null} */
+let runningScenario = null
+
+/**
+ * 总时限到了：把跑到一半的那个场景与还没轮到的都写成结果（`abandoned`、`not-run`），报告与注解里才看得见每个场景的进度。
+ *
+ * @param {Scenario[]} scenarios 场景表里要跑的
+ * @param {ScenarioResult[]} done 已经跑完的
+ * @param {RunningScenario | null} running 此刻在跑的
+ * @param {number} now
+ * @returns {ScenarioResult[]}
+ */
+export function unfinishedResults(scenarios, done, running, now) {
+  const finished = new Set(done.map((result) => result.id))
+  /** @type {ScenarioResult[]} */
+  const rest = []
+  for (const scenario of scenarios) {
+    if (finished.has(scenario.id)) continue
+    const midFlight = running !== null && running.id === scenario.id
+    rest.push({
+      id: scenario.id,
+      title: scenario.title,
+      ok: false,
+      status: midFlight ? 'abandoned' : 'not-run',
+      error: midFlight
+        ? `abandoned after ${((now - running.startedAt) / 1000).toFixed(1)} s: the check ran out of its budget`
+        : 'not run: the check ran out of its budget before it started',
+      notes: midFlight
+        ? [...running.measured].map(
+            ([name, value]) => `${name}=${String(value)}`,
+          )
+        : [],
+      elapsedMs: midFlight ? now - running.startedAt : 0,
+    })
+  }
+  return rest
+}
+
+/**
  * 跑一个场景：清场、执行、核对页面没有抛异常；永不 reject。
  *
  * @param {Scenario} scenario
@@ -3553,6 +3968,8 @@ async function runScenario(scenario, setup) {
   /** @type {Tab[]} */
   const extraTabs = []
   let screenshotTaken = false
+  const flight = { id: scenario.id, title: scenario.title, startedAt, measured }
+  runningScenario = flight
   /** @type {Harness} */
   const h = {
     page: setup.page,
@@ -3636,6 +4053,7 @@ async function runScenario(scenario, setup) {
   for (const tab of extraTabs) {
     await setup.browser.closeTab(tab.targetId).catch(() => {})
   }
+  if (runningScenario === flight) runningScenario = null
   return {
     screenshotTaken,
     result: {
@@ -3672,18 +4090,27 @@ export async function main(args) {
     return parsed.exitCode
   }
   if (nodeMajor() < 22 || typeof globalThis.WebSocket !== 'function') {
-    console.error(
-      `check-browser needs Node 22 or newer (it uses the global WebSocket); this is Node ${process.version}`,
-    )
+    const reason = `check-browser needs Node 22 or newer (it uses the global WebSocket); this is Node ${process.version}`
+    console.error(reason)
+    annotate({ results: [], elapsedMs: 0, exitCode: 2, reason })
     return 2
   }
   const chrome = findChrome()
   if (!chrome.ok) {
-    console.error(
-      `check-browser cannot find a browser: ${chrome.reason}. Install Google Chrome or Chromium, or set CHROME_BIN to its executable.`,
-    )
+    const reason = `check-browser cannot find a browser: ${chrome.reason}. Install Google Chrome or Chromium, or set CHROME_BIN to its executable.`
+    console.error(reason)
+    annotate({ results: [], elapsedMs: 0, exitCode: 2, reason })
     return 2
   }
+  /** @type {number} */
+  let budgetMs
+  try {
+    budgetMs = budgetFromEnv()
+  } catch (error) {
+    console.error(describeError(error))
+    return 2
+  }
+
   const requests = createRequestLog()
   const demo = createDemoServer({ port: 0, log: requests.log })
   const inFlight = trackInFlight(demo.server)
@@ -3691,21 +4118,60 @@ export async function main(args) {
   const address = demo.server.address()
   const origin = `http://127.0.0.1:${typeof address === 'object' && address !== null ? address.port : 0}`
   const startedAt = Date.now()
+  /** @type {ScenarioResult[]} */
+  const results = []
   /** @type {Browser | null} */
   let browser = null
   /** 先关浏览器、再关演示服务器；浏览器没起来时只剩后一件 */
   let closeBrowser = false
   const cleanUp = async () => {
-    if (closeBrowser) await browser?.close()
-    await demo.close()
+    /** @type {string[]} */
+    const failures = []
+    /**
+     * 一件一件收，各有上限：一件收不了不挡另一件。CI 上那次挂住的 30 分钟就是这里——浏览器那一件抛了错，
+     * 后面的演示服务器没有关，它监听的端口让进程永远退不出去
+     *
+     * @param {string} label
+     * @param {() => Promise<unknown>} action
+     */
+    const attempt = async (label, action) => {
+      try {
+        await withTimeout(
+          action(),
+          CLEANUP_TIMEOUT_MS,
+          `${label} did not finish`,
+        )
+      } catch (error) {
+        failures.push(describeError(error))
+      }
+    }
+    if (closeBrowser) {
+      await attempt(
+        'closing the browser',
+        () => browser?.close() ?? Promise.resolve(),
+      )
+    }
+    await attempt('closing the demo server', () => demo.close())
+    if (failures.length > 0) throw new Error(failures.join('; '))
   }
   /** 收到终止信号：先收场再退出，不留 Chrome */
   const onSignal = (/** @type {NodeJS.Signals} */ signal) => {
     void cleanUp().finally(() => process.exit(signal === 'SIGINT' ? 130 : 143))
   }
-  /** 没料到的异常（例如某个没等到 promise 的拒绝）：照样先收场，再以 1 退出，不留 Chrome */
-  const onFatal = (/** @type {unknown} */ error) => {
-    console.error(`check-browser failed: ${describeError(error)}`)
+  /**
+   * 没料到的异常（例如某个没等到 promise 的拒绝）：照样先收场，再以 1 退出，不留 Chrome；CI 上把到那时为止的结果打成注解
+   *
+   * @param {unknown} error
+   */
+  const onFatal = (error) => {
+    const reason = `check-browser failed: ${describeError(error)}`
+    console.error(reason)
+    annotate({
+      results,
+      elapsedMs: Date.now() - startedAt,
+      exitCode: 1,
+      reason,
+    })
     void cleanUp().finally(() => process.exit(1))
   }
   for (const signal of /** @type {NodeJS.Signals[]} */ ([
@@ -3718,8 +4184,10 @@ export async function main(args) {
   process.once('unhandledRejection', onFatal)
   /** @type {number} */
   let code = 1
-  /** @type {string | undefined} 收场自己出了错时的原因 */
+  /** @type {string | undefined} 收场没收干净的原因 */
   let cleanupFailure
+  /** 总时限到了：带着已有的结果收场 */
+  let budgetExceeded = false
   try {
     try {
       browser = await launchBrowser(chrome.path, {
@@ -3738,21 +4206,52 @@ export async function main(args) {
         `browser: ${browser.version} (${chrome.path}); node: ${process.version}`,
       )
       const scenarios = selectScenarios(parsed.options)
-      /** @type {ScenarioResult[]} */
-      const results = []
       let screenshotTaken = false
-      for (const scenario of scenarios) {
-        console.log(`${scenario.id}  ${scenario.title}`)
-        const run = await runScenario(scenario, {
-          page,
-          browser,
-          origin,
-          requests,
-          inFlight,
-          screenshotPath: parsed.options.screenshot,
-        })
-        screenshotTaken = screenshotTaken || run.screenshotTaken
-        results.push(run.result)
+      /**
+       * 总时限：到了就记下时刻，下面与它赛跑的那一段不再等场景。
+       *
+       * @type {Promise<number>}
+       */
+      const budget = new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(Date.now()), budgetMs)
+        // 不挡着进程：场景都跑完、收完场之后进程自己退出
+        timer.unref()
+      })
+      /** 总时限到了之后才跑完的场景不再记：报告里已经把它记成跑到一半了 */
+      let stopped = false
+      const runAll = async () => {
+        for (const scenario of scenarios) {
+          console.log(`${scenario.id}  ${scenario.title}`)
+          const run = await runScenario(scenario, {
+            page,
+            browser: /** @type {Browser} */ (browser),
+            origin,
+            requests,
+            inFlight,
+            screenshotPath: parsed.options.screenshot,
+          })
+          if (stopped) return
+          screenshotTaken = screenshotTaken || run.screenshotTaken
+          results.push(run.result)
+        }
+      }
+      // 跑输的那一头（还在跑的场景）之后自己停下：收场时浏览器一关，它等着的应答就以错误结束
+      const finished = await Promise.race([
+        runAll().then(
+          () => true,
+          () => true,
+        ),
+        budget.then(() => false),
+      ])
+      if (!finished) {
+        budgetExceeded = true
+        stopped = true
+        console.error(
+          `check-browser ran out of its budget of ${budgetMs} ms: stopping with the results it has`,
+        )
+        results.push(
+          ...unfinishedResults(scenarios, results, runningScenario, Date.now()),
+        )
       }
       if (parsed.options.screenshot !== undefined && !screenshotTaken) {
         results.push({
@@ -3767,7 +4266,7 @@ export async function main(args) {
       }
       console.log()
       console.log(formatReport({ results, elapsedMs: Date.now() - startedAt }))
-      code = results.every((result) => result.ok) ? 0 : 1
+      code = finished && results.every((result) => result.ok) ? 0 : 1
     }
   } finally {
     for (const signal of /** @type {NodeJS.Signals[]} */ ([
@@ -3788,8 +4287,16 @@ export async function main(args) {
     console.error(
       `check-browser could not clean up after itself: ${cleanupFailure}`,
     )
-    return 1
+    code = 1
   }
+  annotate({
+    results,
+    elapsedMs: Date.now() - startedAt,
+    exitCode: code,
+    reason: cleanupFailure,
+    budgetExceeded,
+    browser: browser?.version,
+  })
   return code
 }
 
@@ -3799,7 +4306,18 @@ if (
   pathToFileURL(process.argv[1]).href === import.meta.url
 ) {
   process.exitCode = await main(process.argv.slice(2)).catch((error) => {
-    console.error(`check-browser failed: ${describeError(error)}`)
+    const reason = `check-browser failed: ${describeError(error)}`
+    console.error(reason)
+    annotate({ results: [], elapsedMs: 0, exitCode: 1, reason })
     return 1
   })
+  // 安全网：收场之后事件循环应该已经空了，进程自己退出。万一还留着句柄（哪一步没收干净），不让进程无声地
+  // 挂到 CI 的作业超时：几秒之后带着说明强制退出。这个定时器本身不挡着进程退出
+  const stray = setTimeout(() => {
+    console.error(
+      `check-browser is still running ${STRAY_EXIT_MS / 1000} s after it finished: a handle was left behind, exiting now`,
+    )
+    process.exit(process.exitCode || 1)
+  }, STRAY_EXIT_MS)
+  stray.unref()
 }
