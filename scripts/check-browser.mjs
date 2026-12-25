@@ -1207,20 +1207,38 @@ export async function livingGroupMembers(
 
 /**
  * 进程组还在不在（还有没有活着的进程）。Linux 上看 `/proc`（僵尸不算，见 `livingGroupMembers()`）；
- * 没有 `/proc` 的平台（macOS）只能问内核这个组里还有没有进程（信号 0 只探测、不发送）。
+ * 没有 `/proc` 的平台（macOS）只能问内核这个组里还有没有进程：`kill(-pgid, 0)`，信号 0 只探测、不发送。
+ *
+ * macOS 上这个提问有三种结局，只把「还有能发信号的进程」算作还在：
+ * - 成功：组里还有活着的进程；
+ * - `ESRCH`：组已经不在了；
+ * - `EPERM`：组里的进程全都退出了、只是还没被收尸——找到了进程，却一个都没法发信号。Chrome 的辅助进程在主进程
+ *   退出之后有几十毫秒正是这样，之后自己变成 `ESRCH`。僵尸不占端口、不占文件，把它当成错误，一次全部通过的检查
+ *   就会被报成「没收干净」；与 Linux 上不把僵尸算作「还在」是同一个口径。
+ * 别的错误照旧抛出。
+ *
+ * 导出只为测试：平台与探测函数可以注入。
  *
  * @param {number} pid 进程组首进程的 pid
+ * @param {{ platform?: NodeJS.Platform, kill?: typeof process.kill }} [deps]
  * @returns {Promise<boolean>}
  */
-async function groupAlive(pid) {
-  if (process.platform === 'linux') {
+export async function groupAlive(
+  pid,
+  {
+    platform = process.platform,
+    kill = (pgid, signal) => process.kill(pgid, signal),
+  } = {},
+) {
+  if (platform === 'linux') {
     return (await livingGroupMembers(pid)).length > 0
   }
   try {
-    process.kill(-pid, 0)
+    kill(-pid, 0)
     return true
   } catch (error) {
-    if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ESRCH') {
+    const code = /** @type {NodeJS.ErrnoException} */ (error).code
+    if (code === 'ESRCH' || code === 'EPERM') {
       return false
     }
     throw error

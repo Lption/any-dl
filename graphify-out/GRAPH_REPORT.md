@@ -1,17 +1,17 @@
 # Graph Report - large-file-download-in-web  (2026-12-25)
 
 ## Corpus Check
-- 53 files · ~141,185 words
+- 53 files · ~141,426 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 4 file(s) not represented in the graph (top: (none) 4)
 
 ## Summary
-- 779 nodes · 1902 edges · 32 communities (31 shown, 1 thin omitted)
+- 779 nodes · 1903 edges · 32 communities (31 shown, 1 thin omitted)
 - Extraction: 97% EXTRACTED · 3% INFERRED · 0% AMBIGUOUS · INFERRED: 55 edges (avg confidence: 0.85)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `a2242647`
+- Built from commit: `64e86752`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -131,7 +131,7 @@ Cohesion: 0.15
 Nodes (13): devDependencies, eslint@^9.39.4, fake-indexeddb@^6.2.9, prettier@^3.10.3, @types/node@^22.20.8, typescript@^5.9.3, vite@^7.3.8, eslint (+5 more)
 
 ### Community 13 - "check-browser.test.js"
-Cohesion: 0.10
+Cohesion: 0.11
 Nodes (12): DEFAULT_BUDGET_MS, formatReport(), groupAlive(), livingGroupMembers(), PAGE_BRIDGE, parseProcStat(), parseRequestLine(), SCENARIOS (+4 more)
 
 ### Community 14 - "package.json"

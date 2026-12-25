@@ -24,6 +24,7 @@ import {
   fetchJson,
   findChrome,
   formatReport,
+  groupAlive,
   livingGroupMembers,
   pageBridge,
   parseArgs,
@@ -1173,6 +1174,58 @@ describe('scripts/check-browser.mjs (the parts that touch no browser)', () => {
         await livingGroupMembers(18, async () => [], readStat),
         [],
       )
+    })
+
+    test('groupAlive(): on macOS a group of only zombies (EPERM) counts as gone, like ESRCH; any other error is thrown', async () => {
+      /** @type {[number, number | string | undefined][]} 收到的每一次提问：进程组号与信号 */
+      const asked = []
+      /**
+       * 假的 `process.kill`：`answers` 是每次提问的回答，`null` 表示成功，其余是错误的 code
+       *
+       * @param {(NodeJS.ErrnoException['code'] | null)[]} answers
+       * @returns {typeof process.kill}
+       */
+      const fakeKill =
+        (...answers) =>
+        (pid, signal) => {
+          asked.push([pid, signal])
+          const code = answers.shift()
+          if (code == null) return true
+          throw Object.assign(new Error(`kill ${code}`), { code })
+        }
+      const onMac = (
+        /** @type {(NodeJS.ErrnoException['code'] | null)[]} */ ...answers
+      ) => ({
+        platform: /** @type {NodeJS.Platform} */ ('darwin'),
+        kill: fakeKill(...answers),
+      })
+      // 组里还有活着的进程：问的是整个组（负的进程组号），信号 0 只探测
+      assert.equal(await groupAlive(4242, onMac()), true)
+      assert.deepEqual(asked, [[-4242, 0]])
+      // 组已经不在了
+      assert.equal(await groupAlive(4242, onMac('ESRCH')), false)
+      // 组里只剩还没被收尸的僵尸（macOS 报 EPERM）：同样算不在了。
+      // 从前它被当成错误抛出，一次全部通过的检查因此被报成「没收干净」
+      assert.equal(await groupAlive(4242, onMac('EPERM')), false)
+      // 收场里等进程组空掉的那一步遇到它：直接算空掉，不用等
+      assert.equal(
+        await waitUntilGone(() => groupAlive(4242, onMac('EPERM')), 5 * 1000),
+        true,
+      )
+      // 别的错误照旧抛出，不混进「不在了」里
+      await assert.rejects(groupAlive(4242, onMac('EINVAL')), {
+        code: 'EINVAL',
+      })
+      // Linux 不问内核，看 `/proc`
+      asked.length = 0
+      assert.equal(
+        await groupAlive(999999, {
+          platform: 'linux',
+          kill: fakeKill('EPERM'),
+        }),
+        false,
+      )
+      assert.deepEqual(asked, [])
     })
 
     test('waitUntilGone(): stops as soon as it is gone, and gives up at the limit', async () => {
