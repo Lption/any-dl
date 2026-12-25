@@ -3,7 +3,7 @@
 由 Graphify 0.9.131 的代码图谱生成，不要手工修改；图谱更新后重新生成。
 行号是符号定义所在的行。它是线索，事实以代码为准。
 
-## 文件一览（56 个文件，701 个符号）
+## 文件一览（56 个文件，706 个符号）
 
 每个文件一行：路径和符号数、最前面的几个符号、它在仓库内的依赖（导入、被导入、使用方）。
 
@@ -60,7 +60,7 @@
 - `tests/package.test.js`（2） ｜ pkg、lock
 - `tests/protocol.test.js`（1） ｜ setup() ｜ 导入：`src/defaults.js`、`src/emitter.js`、`src/errors.js`、`src/protocol.js`、`src/types.js`、`tests/helpers/expect.js` 等 7 个
 - `tests/ranges.test.js`（7） ｜ closed()、makeRecord()、bytesOf()、missingBytes()、referenceSubtract()、mulberry32()、randomRecord() ｜ 导入：`src/types.js`、`src/worker/ranges.js`
-- `tests/readme.test.js`（3） ｜ readme、OLD_NAME、section() ｜ 导入：`src/defaults.js`、`src/errors.js`、`src/protocol.js`
+- `tests/readme.test.js`（8） ｜ readme、changelog、OLD_NAME、section()、between()、row()、sentences()、occurrences() ｜ 导入：`src/defaults.js`、`src/errors.js`、`src/protocol.js`
 - `tests/storage.test.js`（16） ｜ deleteDatabase()、withStore()、openBareDatabase()、fakeDatabase()、bytesOf()、bytesIn()、handleOf()、task()、… ｜ 导入：`package.json`、`src/defaults.js`、`src/errors.js`、`src/types.js`、`src/worker/storage.js`、`tests/helpers/expect.js`
 - `tests/worker-entry.test.js`（19） ｜ REPO、LISTENED、lockName()、RUN、HANGING_FETCH()、createFakeTarget()、until()、replies()、… ｜ 导入：`package.json`、`src/defaults.js`、`src/errors.js`、`src/types.js`、`src/worker/core.js`、`src/worker/index.js` 等 12 个
 
@@ -700,9 +700,14 @@ tests/ranges.test.js:68  def missingBytes()
 tests/ranges.test.js:82  def referenceSubtract()
 tests/ranges.test.js:96  def mulberry32()
 tests/ranges.test.js:111  def randomRecord()
-tests/readme.test.js:13  var readme
-tests/readme.test.js:19  var OLD_NAME
-tests/readme.test.js:27  def section()
+tests/readme.test.js:14  var readme
+tests/readme.test.js:15  var changelog
+tests/readme.test.js:24  var OLD_NAME
+tests/readme.test.js:35  def section()
+tests/readme.test.js:50  def between()
+tests/readme.test.js:64  def row()
+tests/readme.test.js:76  def sentences()
+tests/readme.test.js:85  def occurrences()
 tests/storage.test.js:19  def deleteDatabase()
 tests/storage.test.js:40  def withStore()
 tests/storage.test.js:56  def openBareDatabase()

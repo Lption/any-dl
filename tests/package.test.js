@@ -21,7 +21,8 @@ const lock = JSON.parse(
 describe('package.json', () => {
   it('declares the package identity', () => {
     assert.equal(pkg.name, 'any-dl')
-    assert.equal(pkg.version, '0.1.0')
+    // 0.2.0：直接写盘成为新任务的默认，CHANGELOG 里仍标「未发布」，不打 tag
+    assert.equal(pkg.version, '0.2.0')
     assert.equal(pkg.type, 'module')
     assert.equal(pkg.license, 'MIT')
     assert.equal(pkg.author, 'Lption')
@@ -44,6 +45,24 @@ describe('package.json', () => {
     assert.equal(lock.version, pkg.version)
     assert.equal(root.name, pkg.name)
     assert.equal(root.version, pkg.version)
+    // 三处都是 0.2.0，与 CHANGELOG 里标「未发布」的条目对应
+    assert.equal(pkg.version, '0.2.0')
+    assert.equal(lock.version, '0.2.0')
+    assert.equal(root.version, '0.2.0')
+  })
+
+  it('runs the browser check through a script of its own, outside `check`', () => {
+    // 真实浏览器检查要 Chrome 与 Node 22，不进 `npm run check`；CI 单独跑它
+    assert.equal(pkg.scripts['check:browser'], 'node scripts/check-browser.mjs')
+    assert.equal(pkg.scripts.check.includes('check:browser'), false)
+  })
+
+  it('packs under the any-dl name in the bundler smoke check, twice', () => {
+    // `check:bundler` 先清掉旧的 tarball 再打包、再安装：清与装两处通配都认新包名，写错时 `npm install` 找不到文件
+    assert.equal(
+      pkg.scripts['check:bundler'].split('any-dl-*.tgz').length - 1,
+      2,
+    )
   })
 
   it('exposes the main entry, the worker entry and package.json', () => {

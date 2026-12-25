@@ -1,6 +1,6 @@
 {
   "name": "any-dl",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Resumable large file download for the web: ranged parallel fetch in a Worker, IndexedDB checkpoints, direct-to-disk via File System Access API",
   "license": "MIT",
   "author": "Lption",
