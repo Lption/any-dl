@@ -3,7 +3,7 @@
 由 Graphify 0.9.131 的代码图谱生成，不要手工修改；图谱更新后重新生成。
 行号是符号定义所在的行。它是线索，事实以代码为准。
 
-## 文件一览（56 个文件，700 个符号）
+## 文件一览（56 个文件，701 个符号）
 
 每个文件一行：路径和符号数、最前面的几个符号、它在仓库内的依赖（导入、被导入、使用方）。
 
@@ -21,7 +21,7 @@
 - `node:net`（0） ｜  ｜ 被导入：`tests/check-browser.test.js`、`tests/example-server.test.js`
 - `node:worker_threads`（0） ｜  ｜ 被导入：`scripts/check-worker-bundle.mjs`
 - `package.json`（40） ｜ name、version、description、license、author、type、main、exports、… ｜ 被导入：`eslint.config.js`、`tests/dependencies.test.js`、`tests/storage.test.js`、`tests/worker-entry.test.js`
-- `scripts/check-browser.mjs`（122） ｜ MAC_CANDIDATES、LINUX_NAMES、WINDOWS_KEYS、WINDOWS_SUBDIRS、isExecutable()、findOnPath()、findChrome()、QUICK_SKIP、… ｜ 导入：`examples/vanilla/demo-content.mjs`、`examples/vanilla/main.js`、`examples/vanilla/server.mjs`、`node:child_process`、`node:http`、`src/defaults.js` ｜ 被导入：`tests/check-browser.test.js` ｜ 使用方：`tests/check-browser.test.js`
+- `scripts/check-browser.mjs`（123） ｜ MAC_CANDIDATES、LINUX_NAMES、WINDOWS_KEYS、WINDOWS_SUBDIRS、isExecutable()、findOnPath()、findChrome()、QUICK_SKIP、… ｜ 导入：`examples/vanilla/demo-content.mjs`、`examples/vanilla/main.js`、`examples/vanilla/server.mjs`、`node:child_process`、`node:http`、`src/defaults.js` ｜ 被导入：`tests/check-browser.test.js` ｜ 使用方：`tests/check-browser.test.js`
 - `scripts/check-worker-bundle.mjs`（9） ｜ WORKER_MARKERS、CheckError、CheckError.constructor()、listFiles()、toDistPath()、fakeIndexedDbUrl()、probeWorkerChunk()、checkWorkerBundle()、… ｜ 导入：`node:worker_threads` ｜ 被导入：`tests/check-worker-bundle.test.js`
 - `src/defaults.js`（4） ｜ DEFAULTS、CONSTANTS、show()、resolveRunOptions() ｜ 导入：`src/errors.js`、`src/types.js` ｜ 被导入：`examples/vanilla/server.mjs`、`scripts/check-browser.mjs`、`src/manager.js`、`src/worker/chunk.js`、`src/worker/core.js`、`src/worker/direct-chunked.js` 等 16 个 ｜ 使用方：`src/manager.js`、`src/worker/core.js`
 - `src/emitter.js`（1） ｜ createEmitter() ｜ 导入：`src/types.js` ｜ 被导入：`src/manager.js`、`tests/protocol.test.js` ｜ 使用方：`src/manager.js`
@@ -307,7 +307,7 @@ scripts/check-browser.mjs:1686  def fileSize()
 scripts/check-browser.mjs:1692  def entryInfo()
 scripts/check-browser.mjs:1714  def removeEntry()
 scripts/check-browser.mjs:1729  def findPartsDirectory()
-scripts/check-browser.mjs  ……另有 62 个符号未列出，用 `graphify outline scripts/check-browser.mjs` 查看
+scripts/check-browser.mjs  ……另有 63 个符号未列出，用 `graphify outline scripts/check-browser.mjs` 查看
 scripts/check-worker-bundle.mjs:58  var WORKER_MARKERS
 scripts/check-worker-bundle.mjs:75  class CheckError
 scripts/check-worker-bundle.mjs:79  def CheckError.constructor()
@@ -493,12 +493,12 @@ src/worker/storage.js:75  def transact()
 src/worker/storage.js:142  def ascending()
 src/worker/storage.js:153  def openDatabase()
 src/worker/storage.js:197  def createStore()
-tests/check-browser.test.js:41  var REPO_ROOT
-tests/check-browser.test.js:43  var NODE_MAJOR
-tests/check-browser.test.js:449  def getFileHandle()
-tests/check-browser.test.js:474  def on()
-tests/check-browser.test.js:611  def entries()
-tests/check-browser.test.js:768  def close()
+tests/check-browser.test.js:42  var REPO_ROOT
+tests/check-browser.test.js:44  var NODE_MAJOR
+tests/check-browser.test.js:505  def getFileHandle()
+tests/check-browser.test.js:530  def on()
+tests/check-browser.test.js:667  def entries()
+tests/check-browser.test.js:824  def close()
 tests/check-worker-bundle.test.js:34  def entryChunk()
 tests/check-worker-bundle.test.js:42  def page()
 tests/check-worker-bundle.test.js:64  def dist()

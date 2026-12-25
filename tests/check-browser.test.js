@@ -19,6 +19,7 @@ import {
   budgetFromEnv,
   chromeArgs,
   ciAnnotations,
+  commitTimings,
   connectCdp,
   createRequestLog,
   fetchJson,
@@ -144,8 +145,8 @@ describe('scripts/check-browser.mjs (the parts that touch no browser)', () => {
   })
 
   describe('the scenario table', () => {
-    test('has the sixteen scenarios of this step, in order, each with { id, title, run }', () => {
-      // T1：BH-3 至 BH-7、BH-12 至 BH-14 的缓冲写盘版本（8 个）→ T6：补上分块直写的，16 个 → T10：补到 20 个
+    test('has the twenty scenarios of this step, in order, each with { id, title, run }', () => {
+      // T1：BH-3 至 BH-7、BH-12 至 BH-14 的缓冲写盘版本（8 个）→ T6：补上分块直写的，16 个 → T10：补上单文件直写的，20 个
       assert.deepEqual(
         SCENARIOS.map((scenario) => scenario.id),
         [
@@ -163,6 +164,10 @@ describe('scripts/check-browser.mjs (the parts that touch no browser)', () => {
           'BH-12',
           'BH-13',
           'BH-14',
+          'BH-15',
+          'BH-16',
+          'BH-17',
+          'BH-18',
           'BH-19',
           'BH-20',
         ],
@@ -185,6 +190,57 @@ describe('scripts/check-browser.mjs (the parts that touch no browser)', () => {
       // 不带 --quick 时一个不少
       assert.equal(selectScenarios().length, SCENARIOS.length)
       assert.equal(selectScenarios({ quick: false }).length, SCENARIOS.length)
+    })
+
+    test('commitTimings(): commits are the jumps of savedSize, and a reopen lasts until the first byte of the next batch', () => {
+      // BH-2 第三遍与 BH-16 只记录不断言的数字。`at` 是页面里的毫秒，`task` 是那一刻的快照
+      /**
+       * 一个带快照的事件
+       *
+       * @param {number} time
+       * @param {number} loaded
+       * @param {number} savedSize
+       * @param {string} [type]
+       */
+      const at = (time, loaded, savedSize, type = 'progress') => ({
+        type,
+        at: time,
+        payload: {
+          id: 'A',
+          task: { loaded, savedSize, mergedSize: savedSize },
+        },
+      })
+      const events = [
+        {
+          type: 'started',
+          at: 0,
+          payload: { id: 'A', task: { loaded: 0, savedSize: 0 } },
+        },
+        at(100, 10, 0),
+        at(200, 20, 0),
+        // 批末提交
+        at(300, 20, 20),
+        // 一次没有推进的快照：重开的耗时仍然从提交那一刻量起
+        at(500, 20, 20),
+        // 下一批的第一片到了：这一次重开用了 600 ms
+        at(900, 30, 20),
+        at(1000, 40, 20),
+        at(1100, 40, 40),
+        at(2900, 50, 40),
+        at(3000, 60, 40),
+        // 收尾时的最后一次提交：之后没有下一批
+        at(3100, 60, 60, 'completed'),
+      ]
+      assert.deepEqual(commitTimings(events), {
+        commits: 3,
+        reopenMs: [600, 1800],
+      })
+      // 一次提交都没有；一个事件都没有
+      assert.deepEqual(commitTimings(events.slice(0, 3)), {
+        commits: 0,
+        reopenMs: [],
+      })
+      assert.deepEqual(commitTimings([]), { commits: 0, reopenMs: [] })
     })
 
     test('BH-2 and BH-19, which download 1200 MiB, get a time limit of their own', () => {
